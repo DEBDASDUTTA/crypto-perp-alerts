@@ -1,0 +1,72 @@
+name: Crypto Perp 24/7 Scanner
+
+on:
+  schedule:
+    # Runs every 10 minutes (offset from :00/:30 to reduce GitHub queue delay)
+    - cron: '3,13,23,33,43,53 * * * *'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Run mode'
+        required: true
+        default: 'scan'
+        type: choice
+        options:
+          - scan
+          - test_telegram
+          - report
+
+concurrency:
+  group: crypto-perp-scanner
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Restore & persist 2-scan state and paper logs
+        if: ${{ inputs.mode != 'test_telegram' }}
+        uses: actions/cache@v5
+        with:
+          path: |
+            delta_cache/last_perp_scan_state.json
+            crypto_paper_trades.csv
+            crypto_signals_log.csv
+            crypto_rejected_tracking.csv
+          key: scanner-state-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            scanner-state-
+
+      - name: Test Telegram connection
+        if: ${{ inputs.mode == 'test_telegram' }}
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python crypto_perp_scanner_v2.py --test-telegram
+
+      - name: Run 24/7 Perpetual Scanner
+        if: ${{ inputs.mode == '' || inputs.mode == 'scan' }}
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python crypto_perp_scanner_v2.py --once --no-snapshot
+
+      - name: Print Paper-Trade Report
+        if: ${{ inputs.mode == 'report' }}
+        run: |
+          {
+            echo '```text'
+            python crypto_perp_report_v2.py --no-pause
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          cat crypto_report.txt
