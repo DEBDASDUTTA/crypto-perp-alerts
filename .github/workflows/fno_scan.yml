@@ -1,0 +1,71 @@
+name: NSE F&O Scanner (Upstox)
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Run mode"
+        required: true
+        default: "scan"
+        type: choice
+        options:
+          - scan
+          - test_telegram
+          - test_scan
+          - report
+
+concurrency:
+  group: nse-fno-upstox-scanner
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Restore scanner state & cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            nse_cache
+            paper_trades.csv
+            signals_log.csv
+            rejected_tracking.csv
+          key: fno-state-${{ github.run_id }}
+          restore-keys: |
+            fno-state-
+
+      - name: Run Upstox F&O Scanner v4
+        env:
+          UPSTOX_ANALYTICS_TOKEN: ${{ secrets.UPSTOX_ANALYTICS_TOKEN }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          MODE="${{ github.event.inputs.mode || 'scan' }}"
+          if [ "$MODE" = "test_telegram" ]; then
+            python upstox_fno_scanner_v4.py --test-telegram
+          elif [ "$MODE" = "test_scan" ]; then
+            python upstox_fno_scanner_v4.py --test-scan
+          elif [ "$MODE" = "report" ]; then
+            python upstox_fno_scanner_v4.py --report
+          else
+            python upstox_fno_scanner_v4.py --once
+          fi
+
+      - name: Save scanner state & cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            nse_cache
+            paper_trades.csv
+            signals_log.csv
+            rejected_tracking.csv
+          key: fno-state-${{ github.run_id }}
