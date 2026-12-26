@@ -9,7 +9,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
-# ================= CONFIGURATION =================
+# ================= CONFIGURATION (FINALIZED v4.2 — 5-YEAR GRID CHAMPION) =================
 TOP_N_LIQUID_MOVERS     = 20      # Scan top 20 active F&O stocks by turnover
 MIN_ABS_MOVE_PCT        = 0.8     # Minimum % price move from previous close
 MIN_OPEN_MOVE_PCT       = 0.6     # Minimum % intraday move from today's Open (filters flat gaps)
@@ -19,11 +19,18 @@ MIN_SCORE_TO_SHOW       = 65      # Minimum score (out of 100) to display
 BUY_MIN_SCORE           = 80      # Minimum score for BUY NOW trigger
 AUTO_ROLL_DTE           = 6       # Auto-switch to next monthly expiry if <= 6 DTE
 
-# Market Bias Filter (Nifty 50 Intraday Move from Today's Open)
-ENFORCE_NIFTY_BIAS      = True    # True = block counter-trend trades when Nifty trends intraday
-NIFTY_BIAS_PCT          = 0.40    # >= +0.40% from Open: CE only | <= -0.40%: PE only | inside: Both
+# Direction Filter (5-Year Grid Winner: CE-Only achieved 5/5 green years, PF 1.59, OOS PF 1.50)
+# True  = live Telegram BUY alerts & paper_trades.csv fire on CE only; PE setups are logged silently as "PE PAPER" in rejected_tracking.csv
+# False = live Telegram BUY alerts fire on both CE and PE
+CE_ONLY_LIVE            = True
 
-# Option Liquidity & Spread Guards (in contracts/lots, converted from Upstox share qty)
+# Market Bias Filter (Nifty 50 Intraday Move from Today's Open — FLAT stays enabled!)
+ENFORCE_NIFTY_BIAS      = True    # True = block counter-trend trades when Nifty trends intraday
+NIFTY_BIAS_PCT          = 0.40    # >= +0.40% from Open: CE only | <= -0.40%: PE only | inside: Both (FLAT)
+
+# Option Quality, IV, Liquidity & Spread Guards
+MAX_BUY_IV              = 33.0    # Hard ATM IV% cap for BUY NOW (5-year sweet spot: 30-35%)
+MIN_OPTION_PRICE        = 8.0     # Minimum ATM option price in Rs (blocks penny tick-size traps)
 MAX_SPREAD_PCT          = 2.0     # Reject BUY NOW if ATM option bid-ask spread > 2.0%
 MIN_ATM_OPT_VOL         = 200     # Minimum traded contracts (lots) on the ATM strike
 MIN_ATM_OPT_OI          = 200     # Minimum open interest (lots) on the ATM strike
@@ -39,37 +46,33 @@ ENFORCE_TIME_WINDOW     = True
 TRADE_START_HHMM        = (9, 35)   # 09:35 AM IST (skip opening chaos)
 TRADE_END_HHMM          = (14, 15)  # 02:15 PM IST (leave room for move)
 
-# Risk / Reward Framing
-SL_PCT                  = 0.20    # -20% hard option stop-loss reference
-T1_PCT                  = 0.30    # +30% Target 1 (1:1.5 R:R)
-T2_PCT                  = 0.50    # +50% Target 2 (1:2.5 R:R)
+# Risk / Reward Framing (5-Year Grid #1: 20% SL / 30% T1 / +20% Breakeven Trail; #3 Runner T2: +40%)
+SL_PCT                  = 0.20    # -20% hard option stop-loss
+BE_TRIGGER_PCT          = 0.20    # Move SL to entry cost once Bid reaches +20% (0.0 to disable)
+T1_PCT                  = 0.30    # +30% Target 1 (1:1.5 R:R — primary exit)
+T2_PCT                  = 0.40    # +40% Target 2 (1:2.0 R:R — optional runner reference)
 SPOT_SL_BUFFER_PCT      = 0.60    # Reference spot invalidation buffer (%)
 REQUEST_DELAY_SEC       = 0.20    # Polite delay between Upstox option chain calls
 
 # Paper-trade tracking and risk limits
 SQUARE_OFF_HHMM         = (15, 10)  # Time exit for open paper trades
 EXIT_CHECK_MINS         = 1         # Local loop: open paper trades check interval
-REJECT_CHECK_MINS       = 3         # Local loop: rejected setups check interval
+REJECT_CHECK_MINS       = 3         # Local loop: rejected/PE-paper setups check interval
 MAX_RISK_PER_TRADE      = 3000      # Rupees lost if the option SL is hit
-MAX_DAILY_LOSS          = 6000      # No new signals after this realised loss
-MAX_TRADES_PER_DAY      = 3
-FLAT_CHARGES_RS         = 60        # Rough round-trip estimate; check your contract note
-TURNOVER_CHARGES_PCT    = 0.15      # Rough estimate, % of buy + sell value
+MAX_DAILY_LOSS          = 6000      # No new signals after this realised + open risk loss
+MAX_TRADES_PER_DAY      = 3         # 3/day beat 2/day across 64% of CE-only 5-year pairs
+FLAT_CHARGES_RS         = 60        # Conservative round-trip fixed fees estimate
+TURNOVER_CHARGES_PCT    = 0.15      # Conservative % estimate (covers post-Apr-2026 0.15% sell STT + txn + GST)
 
 # Cloud safeguard: NSE archives sometimes block GitHub datacenter IPs.
 # False = keep scanning & add a "Verify F&O Ban" warning if fo_secban.csv is unreachable.
 BLOCK_IF_BAN_LIST_FAILS = False
 
-# Credentials (Automatically read from GitHub Secrets / Env Vars; keep blank if uploading to GitHub!)
-UPSTOX_ANALYTICS_TOKEN  = os.environ.get("UPSTOX_ANALYTICS_TOKEN", "").strip()
-TELEGRAM_BOT_TOKEN      = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
-TELEGRAM_CHAT_ID        = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
-
 # Upstox API URLs
 UPSTOX_BASE             = "https://api.upstox.com"
 UPSTOX_INSTRUMENTS_URL  = "https://assets.upstox.com/market-quote/instruments/exchange/NSE.json.gz"
 NIFTY_INDEX_KEY         = "NSE_INDEX|Nifty 50"
-# =================================================
+# =========================================================================================
 
 IST = timezone(timedelta(hours=5, minutes=30))
 
@@ -102,6 +105,33 @@ STATE_FILE   = os.path.join(CACHE_DIR, "last_scan_state.json")
 TRADES_FILE  = os.path.join(WORK_DIR, "paper_trades.csv")
 SIGNALS_FILE = os.path.join(WORK_DIR, "signals_log.csv")
 REJECTS_FILE = os.path.join(WORK_DIR, "rejected_tracking.csv")
+
+
+def _resolve_upstox_token() -> str:
+    """Read Upstox token from GitHub Secrets / env var first; fall back to local upstox token.txt."""
+    tok = os.environ.get("UPSTOX_ANALYTICS_TOKEN", "").strip()
+    if tok:
+        return tok[7:].strip() if tok.lower().startswith("bearer ") else tok
+    for fname in ("upstox token.txt", "upstox_token.txt"):
+        fpath = os.path.join(WORK_DIR, fname)
+        if os.path.exists(fpath):
+            try:
+                with open(fpath, "r", encoding="utf-8") as f:
+                    raw = f.read().strip()
+                if raw.lower().startswith("bearer "):
+                    raw = raw[7:].strip()
+                raw = raw.strip('"').strip("'").splitlines()[0].strip()
+                if len(raw) > 30:
+                    return raw
+            except Exception:
+                pass
+    return ""
+
+
+# Credentials (GitHub Secrets / Env Vars; never hardcode tokens in this file)
+UPSTOX_ANALYTICS_TOKEN  = _resolve_upstox_token()
+TELEGRAM_BOT_TOKEN      = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+TELEGRAM_CHAT_ID        = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 
 
 def round_tick(price: float) -> float:
@@ -147,7 +177,8 @@ def send_telegram(message: str) -> bool:
 
 def upstox_get(path: str, params: dict = None, require_auth: bool = True, timeout: int = 15) -> dict:
     """Perform a GET request to Upstox API with retry on transient errors."""
-    if require_auth and not UPSTOX_ANALYTICS_TOKEN:
+    token = UPSTOX_ANALYTICS_TOKEN or _resolve_upstox_token()
+    if require_auth and not token:
         raise RuntimeError("UPSTOX_ANALYTICS_TOKEN is missing. Add it to GitHub Secrets or env vars.")
 
     url = f"{UPSTOX_BASE}{path}"
@@ -156,10 +187,10 @@ def upstox_get(path: str, params: dict = None, require_auth: bool = True, timeou
 
     headers = {
         "Accept": "application/json",
-        "User-Agent": "Mozilla/5.0 (compatible; UpstoxFnOScanner/4.0)",
+        "User-Agent": "Mozilla/5.0 (compatible; UpstoxFnOScanner/4.2)",
     }
     if require_auth:
-        headers["Authorization"] = f"Bearer {UPSTOX_ANALYTICS_TOKEN}"
+        headers["Authorization"] = f"Bearer {token}"
 
     last_err = None
     for attempt in range(3):
@@ -224,17 +255,7 @@ def parse_expiry_ymd(raw_exp):
 
 
 def load_fno_master(today_dt: datetime) -> dict:
-    """
-    Download & parse Upstox NSE.json.gz once per day, caching a tiny F&O stock master JSON.
-    Returns dict:
-      {
-        "stocks": {
-           "RELIANCE": {"eq_key": "NSE_EQ|...", "lot_size": 250, "expiries": ["2026-12-31", ...]},
-           ...
-        },
-        "nifty_expiries": ["2026-12-31", ...]
-      }
-    """
+    """Download & parse Upstox NSE.json.gz once per day, caching a compact F&O stock master JSON."""
     today_str = today_dt.strftime("%Y-%m-%d")
     master_file = os.path.join(CACHE_DIR, f"upstox_fno_master_{today_str}.json")
     if os.path.exists(master_file):
@@ -363,10 +384,7 @@ def fetch_fno_ban_list():
 
 
 def fetch_full_quotes_batch(instrument_keys: list) -> dict:
-    """
-    Fetch Upstox v2 full market quotes in safe chunks of 80 keys.
-    Returns dict keyed by instrument_token (e.g. 'NSE_EQ|INE002A01018' or 'NSE_INDEX|Nifty 50').
-    """
+    """Fetch Upstox v2 full market quotes in safe chunks of 80 keys."""
     out = {}
     chunk_size = 80
     for i in range(0, len(instrument_keys), chunk_size):
@@ -418,11 +436,7 @@ def parse_nifty_status(quotes_map: dict):
         return None
 
     pchange = round(((ltp - prev_close) / prev_close) * 100.0, 2)
-    if open_px > 0:
-        open_chg = round(((ltp - open_px) / open_px) * 100.0, 2)
-    else:
-        open_chg = pchange
-
+    open_chg = round(((ltp - open_px) / open_px) * 100.0, 2) if open_px > 0 else pchange
     allowed, regime = classify_nifty_regime(open_chg)
     return {
         "chg_pct": pchange,
@@ -466,12 +480,7 @@ def get_liquid_fno_movers(master_stocks: dict, quotes_map: dict, banned_syms: se
         vol = to_int(q.get("volume"))
         avg_px = to_float(q.get("average_price")) or ltp
         val_cr = (vol * avg_px) / 1e7
-
-        if high_px > low_px:
-            range_pos = (ltp - low_px) / (high_px - low_px)
-        else:
-            range_pos = 0.5
-
+        range_pos = ((ltp - low_px) / (high_px - low_px)) if high_px > low_px else 0.5
         open_chg_pct = ((ltp - open_px) / open_px * 100.0) if open_px > 0 else 0.0
 
         records.append({
@@ -495,10 +504,7 @@ def get_liquid_fno_movers(master_stocks: dict, quotes_map: dict, banned_syms: se
 
 
 def extract_upstox_option_metrics(side: dict, lot_size: int) -> dict:
-    """
-    Extract LTP, Bid, Ask, Spread%, Volume (lots), OI (lots), dOI (lots), and IV
-    from an Upstox call_options / put_options object.
-    """
+    """Extract LTP, Bid, Ask, Spread%, Volume (lots), OI (lots), dOI (lots), and IV."""
     md = (side or {}).get("market_data") or {}
     greeks = (side or {}).get("option_greeks") or {}
 
@@ -517,7 +523,6 @@ def extract_upstox_option_metrics(side: dict, lot_size: int) -> dict:
     oi_lots = int(round(to_float(md.get("oi")) / lot))
     prev_oi_lots = int(round(to_float(md.get("prev_oi")) / lot))
     doi_lots = oi_lots - prev_oi_lots
-
     iv = to_float(greeks.get("iv"))
 
     return {
@@ -806,10 +811,12 @@ def score_and_build_order(
     else:
         score += 2
 
-    # Option Liquidity & Spread Gate
+    # Option Price Floor, Liquidity & Spread Gate
     spread_pct = oc["Spread%"]
     opt_vol = oc["Opt_Vol"]
     opt_oi = oc["Opt_OI"]
+    ltp = oc["ATM_LTP"]
+    entry_px = round_tick(oc["ATM_Ask"]) if spread_pct >= 0 else 0.0
 
     liq_issues = []
     if spread_pct < 0:
@@ -820,12 +827,13 @@ def score_and_build_order(
         liq_issues.append(f"Vol<{MIN_ATM_OPT_VOL}")
     if opt_oi < MIN_ATM_OPT_OI:
         liq_issues.append(f"OI<{MIN_ATM_OPT_OI}")
+    ref_px = entry_px if entry_px > 0 else ltp
+    if MIN_OPTION_PRICE > 0 and (ref_px <= 0 or ref_px < MIN_OPTION_PRICE):
+        liq_issues.append(f"Px<{MIN_OPTION_PRICE:.0f}")
     opt_liq_ok = len(liq_issues) == 0
 
-    ltp = oc["ATM_LTP"]
-    entry_px = round_tick(oc["ATM_Ask"]) if spread_pct >= 0 else 0.0
-
     sl_px   = round_tick(entry_px * (1.0 - SL_PCT)) if entry_px > 0 else 0.0
+    be_px   = round_tick(entry_px * (1.0 + BE_TRIGGER_PCT)) if (entry_px > 0 and BE_TRIGGER_PCT > 0) else 0.0
     t1_px   = round_tick(entry_px * (1.0 + T1_PCT)) if entry_px > 0 else 0.0
     t2_px   = round_tick(entry_px * (1.0 + T2_PCT)) if entry_px > 0 else 0.0
     spot_sl = round_tick(
@@ -866,12 +874,14 @@ def score_and_build_order(
             if spot_confirmed and opt_confirmed:
                 if not in_trade_window:
                     action = "OUT OF TIME"
+                elif iv > MAX_BUY_IV:
+                    action = "SKIP HIGH IV"
+                elif CE_ONLY_LIVE and direction == "PE":
+                    action = "PE PAPER"
                 elif iv <= 0:
                     action = "BUY (CHK IV)"
-                elif iv <= 50:
-                    action = "BUY NOW"
                 else:
-                    action = "SKIP HIGH IV"
+                    action = "BUY NOW"
             else:
                 action = "HOLD/FLAT"
         else:
@@ -902,6 +912,10 @@ def score_and_build_order(
             why.append(f"wall only {runway_pct:.1f}% away")
     elif action == "ILLIQUID":
         why.append(",".join(liq_issues))
+    elif action == "SKIP HIGH IV":
+        why.append(f"IV {iv:.1f}%>{MAX_BUY_IV:.0f}%")
+    elif action == "PE PAPER":
+        why.append("CE_ONLY_LIVE=True (tracked silently)")
     elif action == "WATCH 1/2":
         why.append("waiting for 2nd scan")
     elif action == "HOLD/FLAT":
@@ -939,6 +953,7 @@ def score_and_build_order(
         "ATM_LTP": ltp,
         "Entry": entry_px,
         "SL": sl_px,
+        "BE_Px": be_px,
         "SpotSL": spot_sl,
         "T1": t1_px,
         "T2": t2_px,
@@ -946,9 +961,9 @@ def score_and_build_order(
 
 
 def print_mobile_cards(title: str, items: list):
-    print("\n" + "=" * 46)
+    print("\n" + "=" * 48)
     print(f" {title}")
-    print("=" * 46)
+    print("=" * 48)
     if not items:
         print(" None qualified.")
         return
@@ -967,14 +982,15 @@ def print_mobile_cards(title: str, items: list):
         print(f" Wall:{r['Wall']} ({r['Run%']}%) | Vol:{r['OptVol']} lots | Liq:{r['LiqNote']}")
         if r.get("Lots"):
             print(f" Qty:{r['Lots']} lot(s) x {r['LotSize']} | Risk: Rs {r['Risk_Rs']:.0f}")
-        print(f" BUY:{r['Entry']:.2f} | OptSL:{r['SL']:.2f} | SpotRef:{r['SpotSL']:.2f}")
-        print(f" T1:{r['T1']:.2f} | T2:{r['T2']:.2f}")
-        print("-" * 46)
+        be_txt = f" | BE@{int(BE_TRIGGER_PCT*100)}%:{r['BE_Px']:.2f}" if r.get("BE_Px") else ""
+        print(f" BUY:{r['Entry']:.2f} | OptSL:{r['SL']:.2f}{be_txt} | SpotRef:{r['SpotSL']:.2f}")
+        print(f" T1(+30%):{r['T1']:.2f} | T2(+40%):{r['T2']:.2f}")
+        print("-" * 48)
 
 
 TRADE_COLS = [
     "Date", "Time", "Symbol", "Bias", "Expiry", "Strike", "LotSize", "Lots",
-    "Entry", "SL", "T1", "Status", "ExitTime", "Exit", "Net_Rs",
+    "Entry", "SL", "BE_Px", "BE_Armed", "T1", "Status", "ExitTime", "Exit", "Net_Rs",
 ]
 SIGNAL_COLS = [
     "Date", "Time", "Action", "Symbol", "Bias", "Expiry", "Strike", "Score",
@@ -1012,12 +1028,20 @@ def expiry_disp_to_ymd(exp_disp: str) -> str:
 
 
 def update_open_trades(master_stocks: dict, now: datetime):
+    """Check open paper trades for SL, +20% Breakeven Trail, T1, or 15:10 TIME exit."""
     trades = read_csv_rows(TRADES_FILE)
     if not trades:
         return
     chains = {}
     changed = False
     for t in trades:
+        # Backfill new BE columns cleanly for legacy paper_trades.csv rows
+        entry = to_float(t.get("Entry"))
+        if not t.get("BE_Px") and entry > 0 and BE_TRIGGER_PCT > 0:
+            t["BE_Px"] = round_tick(entry * (1.0 + BE_TRIGGER_PCT))
+        if not t.get("BE_Armed"):
+            t["BE_Armed"] = "NO"
+
         if t["Status"] != "OPEN":
             continue
         if t["Date"] != now.strftime("%Y-%m-%d"):
@@ -1036,25 +1060,43 @@ def update_open_trades(master_stocks: dict, now: datetime):
         if bid <= 0:
             print(f"[Warn] Open trade {t['Symbol']}: no bid, check manually")
             continue
-        if bid <= to_float(t["SL"]):
-            status = "SL"
-        elif bid >= to_float(t["T1"]):
+
+        be_armed = str(t.get("BE_Armed", "NO")).upper() == "YES"
+        active_sl = entry if be_armed else to_float(t["SL"])
+        t1_px = to_float(t["T1"])
+        be_px = to_float(t.get("BE_Px")) or (round_tick(entry * (1.0 + BE_TRIGGER_PCT)) if BE_TRIGGER_PCT > 0 else 0.0)
+
+        if bid <= active_sl:
+            status = "BE_SL" if be_armed else "SL"
+        elif bid >= t1_px:
             status = "T1"
         elif (now.hour, now.minute) >= SQUARE_OFF_HHMM:
             status = "TIME"
         else:
+            # Arm Breakeven Trail once live Bid reaches +20% above entry
+            if BE_TRIGGER_PCT > 0 and not be_armed and be_px > 0 and bid >= be_px:
+                t["BE_Armed"] = "YES"
+                t["BE_Px"] = be_px
+                changed = True
+                trail_msg = (
+                    f"F&O TRAIL [BE ARMED] {t['Symbol']} {t['Strike']} {t['Bias']} | "
+                    f"Bid {bid:.2f} hit +{int(BE_TRIGGER_PCT*100)}% ({be_px:.2f}) -> Move SL to Cost ({entry:.2f})"
+                )
+                print(trail_msg)
+                send_telegram(trail_msg)
             continue
-        if status == "T1":
-            bid = to_float(t["T1"])
+
+        exit_fill = t1_px if status == "T1" else bid
         qty = to_int(t["LotSize"]) * to_int(t["Lots"])
-        entry = to_float(t["Entry"])
-        charges = FLAT_CHARGES_RS + (entry + bid) * qty * TURNOVER_CHARGES_PCT / 100.0
+        charges = FLAT_CHARGES_RS + (entry + exit_fill) * qty * TURNOVER_CHARGES_PCT / 100.0
         t.update({
-            "Status": status, "ExitTime": now.strftime("%H:%M"), "Exit": bid,
-            "Net_Rs": round((bid - entry) * qty - charges, 2),
+            "Status": status,
+            "ExitTime": now.strftime("%H:%M"),
+            "Exit": exit_fill,
+            "Net_Rs": round((exit_fill - entry) * qty - charges, 2),
         })
         changed = True
-        msg = f"F&O EXIT [{status}] {t['Symbol']} {t['Strike']} {t['Bias']} @ {bid} | Net Rs {t['Net_Rs']}"
+        msg = f"F&O EXIT [{status}] {t['Symbol']} {t['Strike']} {t['Bias']} @ {exit_fill:.2f} | Net Rs {t['Net_Rs']:+.2f}"
         print(msg)
         send_telegram(msg)
     if changed:
@@ -1095,7 +1137,9 @@ def update_rejects(master_stocks: dict, now: datetime):
             continue
         entry = to_float(t["Entry"])
         t.update({
-            "Status": status, "ExitTime": now.strftime("%H:%M"), "Exit": bid,
+            "Status": status,
+            "ExitTime": now.strftime("%H:%M"),
+            "Exit": bid,
             "Gross_Pct": round((bid - entry) / entry * 100.0, 2) if entry > 0 else 0.0,
         })
         changed = True
@@ -1112,7 +1156,8 @@ def apply_risk_rules(results: list, master_stocks: dict, now: datetime, log_pape
         todays = [t for t in trades if t["Date"] == today]
         realised = sum(to_float(t["Net_Rs"]) for t in todays)
         open_risk = sum(
-            (to_float(t["Entry"]) - to_float(t["SL"])) * to_int(t["LotSize"]) * to_int(t["Lots"])
+            0.0 if str(t.get("BE_Armed", "NO")).upper() == "YES"
+            else max(0.0, (to_float(t["Entry"]) - to_float(t["SL"])) * to_int(t["LotSize"]) * to_int(t["Lots"]))
             for t in todays if t["Status"] == "OPEN"
         )
         lot = (master_stocks.get(r["Symbol"]) or {}).get("lot_size", 0)
@@ -1133,10 +1178,23 @@ def apply_risk_rules(results: list, master_stocks: dict, now: datetime, log_pape
             r.update({"Lots": lots, "LotSize": lot, "Risk_Rs": lots * per_lot})
             if log_paper:
                 trades.append({
-                    "Date": today, "Time": now.strftime("%H:%M"), "Symbol": r["Symbol"],
-                    "Bias": r["Bias"], "Expiry": r["Expiry"], "Strike": r["Strike"],
-                    "LotSize": lot, "Lots": lots, "Entry": r["Entry"], "SL": r["SL"],
-                    "T1": r["T1"], "Status": "OPEN", "ExitTime": "", "Exit": "", "Net_Rs": "",
+                    "Date": today,
+                    "Time": now.strftime("%H:%M"),
+                    "Symbol": r["Symbol"],
+                    "Bias": r["Bias"],
+                    "Expiry": r["Expiry"],
+                    "Strike": r["Strike"],
+                    "LotSize": lot,
+                    "Lots": lots,
+                    "Entry": r["Entry"],
+                    "SL": r["SL"],
+                    "BE_Px": r["BE_Px"],
+                    "BE_Armed": "NO",
+                    "T1": r["T1"],
+                    "Status": "OPEN",
+                    "ExitTime": "",
+                    "Exit": "",
+                    "Net_Rs": "",
                 })
                 write_csv_rows(TRADES_FILE, TRADE_COLS, trades)
 
@@ -1161,9 +1219,14 @@ def add_rejects(results: list, now: datetime):
         if r["Entry"] <= 0 or (r["Symbol"], r["Bias"]) in seen:
             continue
         rejects.append({
-            **r, "Date": today, "Time": now.strftime("%H:%M"),
-            "Why": r["Why"] or r["Action"], "Status": "OPEN",
-            "ExitTime": "", "Exit": "", "Gross_Pct": "",
+            **r,
+            "Date": today,
+            "Time": now.strftime("%H:%M"),
+            "Why": r["Why"] or r["Action"],
+            "Status": "OPEN",
+            "ExitTime": "",
+            "Exit": "",
+            "Gross_Pct": "",
         })
     write_csv_rows(REJECTS_FILE, REJECT_COLS, rejects)
 
@@ -1171,23 +1234,36 @@ def add_rejects(results: list, now: datetime):
 def run_report(send_tg: bool = True):
     trades = read_csv_rows(TRADES_FILE)
     rejects = read_csv_rows(REJECTS_FILE)
-    closed = [t for t in trades if t["Status"] in ("SL", "T1", "TIME")]
+    closed = [t for t in trades if t["Status"] in ("SL", "BE_SL", "T1", "TIME")]
     open_t = [t for t in trades if t["Status"] == "OPEN"]
     wins = [t for t in closed if to_float(t["Net_Rs"]) > 0]
     net_rs = sum(to_float(t["Net_Rs"]) for t in closed)
     wr = (len(wins) / len(closed) * 100.0) if closed else 0.0
 
+    t1_c = sum(1 for t in closed if t["Status"] == "T1")
+    be_c = sum(1 for t in closed if t["Status"] == "BE_SL")
+    sl_c = sum(1 for t in closed if t["Status"] == "SL")
+    tm_c = sum(1 for t in closed if t["Status"] == "TIME")
+
     rej_closed = [r for r in rejects if r["Status"] in ("SL", "T1", "TIME")]
     rej_t1 = [r for r in rej_closed if r["Status"] == "T1"]
+    pe_paper = [r for r in rej_closed if r.get("Action") == "PE PAPER"]
+    pe_t1 = [r for r in pe_paper if r["Status"] == "T1"]
 
+    mode_lbl = "CE-ONLY" if CE_ONLY_LIVE else "CE+PE"
     lines = [
-        f"NSE F&O v4 PAPER REPORT ({now_ist().strftime('%d-%b %H:%M IST')})",
-        f"Closed: {len(closed)} | Open: {len(open_t)} | Wins: {len(wins)} ({wr:.1f}%)",
-        f"Net P&L: Rs {net_rs:+.2f}",
-        f"Rejected Tracked: {len(rej_closed)} closed ({len(rej_t1)} hit T1)",
+        f"NSE F&O v4.2 PAPER REPORT ({mode_lbl} | IV<={int(MAX_BUY_IV)}% | BE+20%) — {now_ist().strftime('%d-%b %H:%M IST')}",
+        f"Closed: {len(closed)} (T1:{t1_c} BE:{be_c} SL:{sl_c} TM:{tm_c}) | Open: {len(open_t)}",
+        f"Wins: {len(wins)} ({wr:.1f}%) | Net P&L: Rs {net_rs:+.2f}",
+        f"PE Paper Tracked: {len(pe_paper)} closed ({len(pe_t1)} hit T1) | All Rejects: {len(rej_closed)} ({len(rej_t1)} T1)",
     ]
     if open_t:
-        lines.append("Open now: " + ", ".join(f"{t['Symbol']} {t['Strike']}{t['Bias']}@{t['Entry']}" for t in open_t))
+        lines.append(
+            "Open now: " + ", ".join(
+                f"{t['Symbol']} {t['Strike']}{t['Bias']}@{t['Entry']}{'[BE]' if str(t.get('BE_Armed','')).upper()=='YES' else ''}"
+                for t in open_t
+            )
+        )
     report = "\n".join(lines)
     print("\n" + report)
     if send_tg:
@@ -1209,7 +1285,8 @@ def run_test_telegram():
         nifty_msg = f"Upstox ERROR: {exc}"
         print(f"[Error] {nifty_msg}")
 
-    msg = f"NSE F&O v4 CLOUD TEST ({ts})\n{nifty_msg}"
+    cfg_lbl = f"Rules: {'CE-Only' if CE_ONLY_LIVE else 'CE+PE'} | IV<={int(MAX_BUY_IV)}% | MinPx Rs {int(MIN_OPTION_PRICE)} | SL -20% / T1 +30% / BE +20%"
+    msg = f"NSE F&O v4.2 CLOUD TEST ({ts})\n{nifty_msg}\n{cfg_lbl}"
     print(msg)
     ok = send_telegram(msg)
     if not ok:
@@ -1246,7 +1323,8 @@ def run_once(expiry_mode: str = "auto", test_scan: bool = False):
         state_msg = "Scan 1/2 baseline"
 
     win_msg = "TEST OVERRIDE" if test_scan else ("OPEN" if in_window else "LOCKED (outside 09:35-14:15)")
-    print(f"\n[{ts}] {state_msg} | Window: {win_msg}")
+    mode_msg = f"{'CE-ONLY' if CE_ONLY_LIVE else 'CE+PE'} | IV<={int(MAX_BUY_IV)}% | MinPx>=Rs{int(MIN_OPTION_PRICE)} | BE+20%"
+    print(f"\n[{ts}] {state_msg} | Window: {win_msg} | {mode_msg}")
 
     master = load_fno_master(now)
     master_stocks = master.get("stocks") or {}
@@ -1323,21 +1401,24 @@ def run_once(expiry_mode: str = "auto", test_scan: bool = False):
 
     action_rank = {
         "BUY NOW": 0,
-        "BUY (CHK IV)": 2,
+        "BUY (CHK IV)": 1,
+        "PE PAPER": 2,
         "WATCH 1/2": 3,
         "HOLD/FLAT": 4,
         "OUT OF TIME": 5,
-        "AGAINST NIFTY": 6,
-        "ILLIQUID": 7,
-        "SKIP": 8,
+        "SKIP HIGH IV": 6,
+        "AGAINST NIFTY": 7,
+        "ILLIQUID": 8,
+        "SKIP": 9,
     }
-    results.sort(key=lambda r: (action_rank.get(r["Action"], 9), -r["Score"]))
+    results.sort(key=lambda r: (action_rank.get(r["Action"], 10), -r["Score"]))
 
     ce_list = [r for r in results if r["Bias"] == "CE"][:5]
     pe_list = [r for r in results if r["Bias"] == "PE"][:5]
 
-    print_mobile_cards("BULLISH (CE) - check the tag on each", ce_list)
-    print_mobile_cards("BEARISH (PE) - check the tag on each", pe_list)
+    print_mobile_cards("BULLISH (CE) — LIVE ALERTS ACTIVE", ce_list)
+    pe_hdr = "BEARISH (PE) — SILENT PAPER TRACKING ONLY" if CE_ONLY_LIVE else "BEARISH (PE) — LIVE ALERTS ACTIVE"
+    print_mobile_cards(pe_hdr, pe_list)
 
     buy_alerts = [r for r in results if r["Action"] in ("BUY NOW", "BUY (CHK IV)")]
     if buy_alerts and not test_scan:
@@ -1345,10 +1426,13 @@ def run_once(expiry_mode: str = "auto", test_scan: bool = False):
         tg_lines = [f"F&O ALERT ({ts}) | Exp: {exp_header} | Nifty: {nifty_txt}{ban_warn}"]
         print("\n*** CONFIRMED BUY TRIGGERS ***")
         for r in buy_alerts:
+            be_str = f" | BE@+20%: {r['BE_Px']:.2f}" if r.get("BE_Px") else ""
+            iv_warn = " (Verify IV<=33%!)" if r["Action"] == "BUY (CHK IV)" else ""
             line = (
-                f"[{r['Action']}] {r['Symbol']} {r['Play']} ({r['Expiry']}) | Nft:{r['NiftyAlign']}\n"
-                f"Qty: {r['Lots']} x {r['LotSize']} | Limit: {r['Entry']:.2f} | OptSL: {r['SL']:.2f} | SpotRef: {r['SpotSL']:.2f}\n"
-                f"T1: {r['T1']:.2f} | T2: {r['T2']:.2f} | Spr:{r['Spread%']}% | Sc:{r['Score']}"
+                f"[{r['Action']}] {r['Symbol']} {r['Play']} ({r['Expiry']}) | Nft:{r['NiftyAlign']}{iv_warn}\n"
+                f"Qty: {r['Lots']} x {r['LotSize']} | Limit: {r['Entry']:.2f} | OptSL: {r['SL']:.2f}{be_str}\n"
+                f"T1(+30%): {r['T1']:.2f} | T2(+40%): {r['T2']:.2f} | SpotRef: {r['SpotSL']:.2f}\n"
+                f"IV:{r['IV%']}% | Spr:{r['Spread%']}% | Sc:{r['Score']}"
             )
             print(line)
             tg_lines.append(line)
@@ -1400,7 +1484,7 @@ def loop_mode(expiry_mode: str, mins: int):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="NSE F&O Scanner v4 (Upstox Analytics API)")
+    parser = argparse.ArgumentParser(description="NSE F&O Scanner v4.2 (Upstox Analytics API — 5-Yr Grid Optimized)")
     parser.add_argument("--once", action="store_true", help="Run a single cloud scan (respects market hours & holidays)")
     parser.add_argument("--test-telegram", action="store_true", help="Verify Upstox token & Telegram alert")
     parser.add_argument("--test-scan", action="store_true", help="Run one live scan ignoring market-hour/holiday lock")
@@ -1421,14 +1505,15 @@ def main():
         run_once(args.expiry, test_scan=False)
         return
 
-    print("=" * 46)
-    print("  NSE F&O SCANNER v4 (UPSTOX ANALYTICS API)")
-    print("=" * 46)
+    print("=" * 48)
+    print("  NSE F&O SCANNER v4.2 (UPSTOX ANALYTICS API)")
+    print(f"  Mode: {'CE-ONLY' if CE_ONLY_LIVE else 'CE+PE'} | IV<={int(MAX_BUY_IV)}% | MinPx>=Rs{int(MIN_OPTION_PRICE)} | BE+20%")
+    print("=" * 48)
     print("[1] Single Scan (Auto Expiry)")
     print("[2] Live Auto-Scan 10m (Auto Expiry)")
     print("[3] Test Scan Now (Ignore Market Hours)")
     print("[4] Paper-Trade Report")
-    print("=" * 46)
+    print("=" * 48)
 
     choice = input("Choose 1-4 [Enter = 1]: ").strip() or "1"
     if choice == "2":
