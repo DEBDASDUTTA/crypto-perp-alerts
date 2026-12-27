@@ -47,6 +47,12 @@ jobs:
           UPSTOX_ANALYTICS_TOKEN: ${{ secrets.UPSTOX_ANALYTICS_TOKEN }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          BREVO_API_KEY: ${{ secrets.BREVO_API_KEY }}
+          ALERT_EMAIL: ${{ secrets.ALERT_EMAIL }}
+          SMSGATE_USER: ${{ secrets.SMSGATE_USER }}
+          SMSGATE_PASS: ${{ secrets.SMSGATE_PASS }}
+          ALERT_PHONE: ${{ secrets.ALERT_PHONE }}
+          SMSGATE_SIM: ${{ secrets.SMSGATE_SIM }}
         run: |
           MODE="${{ github.event.inputs.mode || 'scan' }}"
           if [ "$MODE" = "test_telegram" ]; then
