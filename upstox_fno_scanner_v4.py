@@ -1,9 +1,12 @@
 import argparse
+import base64
 import csv
 import gzip
 import json
 import os
+import smtplib
 import time
+from email.message import EmailMessage
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -128,10 +131,32 @@ def _resolve_upstox_token() -> str:
     return ""
 
 
+# Alert Channel Routing (Telegram sends all; Email sends all; SMS sends trade & test pings only)
+EMAIL_ALERT_EVENTS      = {"BUY", "TRAIL", "EXIT", "REPORT", "TEST"}
+SMS_ALERT_EVENTS        = {"BUY", "TRAIL", "EXIT", "TEST"}
+
 # Credentials (GitHub Secrets / Env Vars; never hardcode tokens in this file)
 UPSTOX_ANALYTICS_TOKEN  = _resolve_upstox_token()
 TELEGRAM_BOT_TOKEN      = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID        = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+
+# Free Email Option A — Brevo API (Recommended: 300 free emails/day, HTTPS, no card needed)
+BREVO_API_KEY           = os.environ.get("BREVO_API_KEY", "").strip()
+BREVO_SENDER_EMAIL      = os.environ.get("BREVO_SENDER_EMAIL", "").strip()
+
+# Free Email Option B — Gmail SMTP Fallback (used automatically if BREVO_API_KEY is blank)
+GMAIL_USER              = os.environ.get("GMAIL_USER", "").strip()
+GMAIL_APP_PASS          = os.environ.get("GMAIL_APP_PASS", "").strip()
+
+# Recipient Email(s) — comma-separated allowed (defaults to GMAIL_USER if using Gmail SMTP)
+ALERT_EMAIL             = os.environ.get("ALERT_EMAIL", "").strip()
+
+# Free Normal SMS via Spare Android Phone — SMSGate Cloud Server (sms-gate.app)
+SMSGATE_USER            = os.environ.get("SMSGATE_USER", "").strip()
+SMSGATE_PASS            = os.environ.get("SMSGATE_PASS", "").strip()
+ALERT_PHONE             = os.environ.get("ALERT_PHONE", "").strip()
+SMSGATE_SIM             = os.environ.get("SMSGATE_SIM", "").strip()  # Optional: "1" or "2" for dual-SIM phones
+SMSGATE_URL             = os.environ.get("SMSGATE_URL", "https://api.sms-gate.app/3rdparty/v1/messages").strip()
 
 
 def round_tick(price: float) -> float:
@@ -173,6 +198,159 @@ def send_telegram(message: str) -> bool:
     except Exception as exc:
         print(f"[Warn] Telegram alert failed: {exc}")
         return False
+
+
+def _parse_phone_numbers(raw: str) -> list:
+    """Normalize comma-separated Indian/E.164 phone numbers (e.g. 98XXXXXXXX -> +9198XXXXXXXX)."""
+    phones = []
+    for part in (raw or "").split(","):
+        cleaned = "".join(ch for ch in part.strip() if ch.isdigit() or ch == "+")
+        if not cleaned:
+            continue
+        if cleaned.startswith("+"):
+            phones.append(cleaned)
+        elif len(cleaned) == 10 and cleaned.isdigit():
+            phones.append("+91" + cleaned)
+        elif len(cleaned) == 11 and cleaned.startswith("0") and cleaned.isdigit():
+            phones.append("+91" + cleaned[1:])
+        elif len(cleaned) == 12 and cleaned.startswith("91") and cleaned.isdigit():
+            phones.append("+" + cleaned)
+        else:
+            phones.append("+" + cleaned)
+    return phones
+
+
+def _parse_emails(raw: str) -> list:
+    return [p.strip() for p in (raw or "").split(",") if p.strip() and "@" in p.strip()]
+
+
+def send_email(subject: str, body: str):
+    """
+    Send alert email via Brevo HTTPS API (preferred) or Gmail SMTP fallback.
+    Returns True if sent, False if configured & failed, None if not configured.
+    """
+    recipients = _parse_emails(ALERT_EMAIL)
+    if not recipients and GMAIL_USER and "@" in GMAIL_USER:
+        recipients = [GMAIL_USER]
+
+    # Option A: Brevo Transactional Email API (300/day free, standard HTTPS)
+    if BREVO_API_KEY and recipients:
+        sender_email = BREVO_SENDER_EMAIL or recipients[0]
+        payload = {
+            "sender": {"name": "NSE F&O Scanner v4.2", "email": sender_email},
+            "to": [{"email": r} for r in recipients],
+            "subject": subject,
+            "textContent": body,
+        }
+        try:
+            req = urllib.request.Request(
+                "https://api.brevo.com/v3/smtp/email",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={
+                    "api-key": BREVO_API_KEY,
+                    "content-type": "application/json",
+                    "accept": "application/json",
+                    "User-Agent": "UpstoxFnOScanner/4.2",
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                resp.read()
+            print(f"[Info] Email sent via Brevo to {', '.join(recipients)}")
+            return True
+        except urllib.error.HTTPError as exc:
+            err_body = ""
+            try:
+                err_body = exc.read().decode("utf-8", errors="ignore")[:220]
+            except Exception:
+                pass
+            print(f"[Warn] Brevo email failed (HTTP {exc.code}): {err_body}")
+            return False
+        except Exception as exc:
+            print(f"[Warn] Brevo email failed: {exc}")
+            return False
+
+    # Option B: Gmail SMTP Fallback (requires 2FA App Password)
+    if GMAIL_USER and GMAIL_APP_PASS and recipients:
+        try:
+            em = EmailMessage()
+            em["Subject"] = subject
+            em["From"] = f"NSE F&O Scanner v4.2 <{GMAIL_USER}>"
+            em["To"] = ", ".join(recipients)
+            em.set_content(body)
+            with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=15) as smtp:
+                smtp.login(GMAIL_USER, GMAIL_APP_PASS)
+                smtp.send_message(em)
+            print(f"[Info] Email sent via Gmail SMTP to {', '.join(recipients)}")
+            return True
+        except Exception as exc:
+            print(f"[Warn] Gmail SMTP email failed: {exc}")
+            return False
+
+    return None
+
+
+def send_sms(text: str):
+    """
+    Send normal SMS through your spare Android phone running SMSGate (sms-gate.app).
+    Returns True if queued/sent, False if configured & failed, None if not configured.
+    """
+    phones = _parse_phone_numbers(ALERT_PHONE)
+    if not (SMSGATE_USER and SMSGATE_PASS and phones):
+        return None
+
+    payload = {
+        "textMessage": {"text": text},
+        "phoneNumbers": phones,
+        "ttl": 300,
+        "priority": 100,
+    }
+    sim_int = to_int(SMSGATE_SIM, 0)
+    if sim_int in (1, 2):
+        payload["simNumber"] = sim_int
+
+    auth_b64 = base64.b64encode(f"{SMSGATE_USER}:{SMSGATE_PASS}".encode("utf-8")).decode("ascii")
+    try:
+        req = urllib.request.Request(
+            SMSGATE_URL,
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Authorization": f"Basic {auth_b64}",
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "User-Agent": "UpstoxFnOScanner/4.2",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            resp.read()
+        print(f"[Info] SMS queued via SMSGate to {', '.join(phones)}")
+        return True
+    except urllib.error.HTTPError as exc:
+        err_body = ""
+        try:
+            err_body = exc.read().decode("utf-8", errors="ignore")[:220]
+        except Exception:
+            pass
+        print(f"[Warn] SMSGate SMS failed (HTTP {exc.code}): {err_body}")
+        return False
+    except Exception as exc:
+        print(f"[Warn] SMSGate SMS failed: {exc}")
+        return False
+
+
+def send_alerts(subject: str, message: str, sms_text: str = None, event: str = "BUY") -> dict:
+    """Dispatch alert across Telegram, Email, and SMSGate according to event type."""
+    res = {
+        "telegram": send_telegram(message),
+        "email": None,
+        "sms": None,
+    }
+    if event in EMAIL_ALERT_EVENTS:
+        res["email"] = send_email(subject, message)
+    if event in SMS_ALERT_EVENTS:
+        res["sms"] = send_sms(sms_text if sms_text is not None else message)
+    return res
 
 
 def upstox_get(path: str, params: dict = None, require_auth: bool = True, timeout: int = 15) -> dict:
@@ -1083,7 +1261,8 @@ def update_open_trades(master_stocks: dict, now: datetime):
                     f"Bid {bid:.2f} hit +{int(BE_TRIGGER_PCT*100)}% ({be_px:.2f}) -> Move SL to Cost ({entry:.2f})"
                 )
                 print(trail_msg)
-                send_telegram(trail_msg)
+                trail_sms = f"BE TRAIL {t['Symbol']} {t['Strike']}{t['Bias']}: Bid {bid:.2f} (+20%). Move SL to {entry:.2f}"
+                send_alerts(f"F&O TRAIL [BE ARMED] {t['Symbol']} {t['Strike']} {t['Bias']}", trail_msg, sms_text=trail_sms, event="TRAIL")
             continue
 
         exit_fill = t1_px if status == "T1" else bid
@@ -1098,7 +1277,7 @@ def update_open_trades(master_stocks: dict, now: datetime):
         changed = True
         msg = f"F&O EXIT [{status}] {t['Symbol']} {t['Strike']} {t['Bias']} @ {exit_fill:.2f} | Net Rs {t['Net_Rs']:+.2f}"
         print(msg)
-        send_telegram(msg)
+        send_alerts(f"F&O EXIT [{status}] {t['Symbol']} {t['Strike']} {t['Bias']}", msg, sms_text=msg, event="EXIT")
     if changed:
         write_csv_rows(TRADES_FILE, TRADE_COLS, trades)
 
@@ -1267,7 +1446,7 @@ def run_report(send_tg: bool = True):
     report = "\n".join(lines)
     print("\n" + report)
     if send_tg:
-        send_telegram(report)
+        send_alerts(f"NSE F&O v4.2 Report ({now_ist().strftime('%d-%b')})", report, event="REPORT")
 
 
 def run_test_telegram():
@@ -1287,10 +1466,17 @@ def run_test_telegram():
 
     cfg_lbl = f"Rules: {'CE-Only' if CE_ONLY_LIVE else 'CE+PE'} | IV<={int(MAX_BUY_IV)}% | MinPx Rs {int(MIN_OPTION_PRICE)} | SL -20% / T1 +30% / BE +20%"
     msg = f"NSE F&O v4.2 CLOUD TEST ({ts})\n{nifty_msg}\n{cfg_lbl}"
+    sms_msg = f"F&O v4.2 TEST ({now.strftime('%H:%M')} IST): {nifty_msg} | CE-Only IV<=33% BE+20%"
     print(msg)
-    ok = send_telegram(msg)
-    if not ok:
+    status = send_alerts("NSE F&O v4.2 Cloud Test", msg, sms_text=sms_msg, event="TEST")
+    lbl = lambda v: "OK" if v is True else ("FAILED" if v is False else "Not Configured")
+    print(f"Channel Status -> Telegram: {lbl(status['telegram'])} | Email: {lbl(status['email'])} | SMS: {lbl(status['sms'])}")
+    if not status["telegram"]:
         raise RuntimeError("Telegram test message failed. Check TELEGRAM_BOT_TOKEN & TELEGRAM_CHAT_ID.")
+    if status["email"] is False:
+        raise RuntimeError("Email test failed. Check BREVO_API_KEY / GMAIL credentials & ALERT_EMAIL.")
+    if status["sms"] is False:
+        raise RuntimeError("SMSGate test failed. Check SMSGATE_USER, SMSGATE_PASS, ALERT_PHONE & keep Cloud Server ON.")
     if "ERROR" in nifty_msg:
         raise RuntimeError(nifty_msg)
 
@@ -1436,7 +1622,20 @@ def run_once(expiry_mode: str = "auto", test_scan: bool = False):
             )
             print(line)
             tg_lines.append(line)
-        send_telegram("\n\n".join(tg_lines))
+        sms_parts = []
+        for r in buy_alerts:
+            exp_short = r["Expiry"][:6].replace("-", "")
+            sms_parts.append(
+                f"BUY {r['Symbol']} {r['Play']}({exp_short}) Q:{r['Lots']}x{r['LotSize']} "
+                f"Lim:{r['Entry']:.2f} SL:{r['SL']:.2f} BE:{r['BE_Px']:.2f} T1:{r['T1']:.2f} IV:{r['IV%']}%"
+            )
+        syms_subj = ", ".join(f"{r['Symbol']} {r['Play']}" for r in buy_alerts)
+        send_alerts(
+            subject=f"F&O BUY ALERT: {syms_subj}",
+            message="\n\n".join(tg_lines),
+            sms_text=" | ".join(sms_parts),
+            event="BUY",
+        )
 
 
 def wait_and_monitor(mins: int):
