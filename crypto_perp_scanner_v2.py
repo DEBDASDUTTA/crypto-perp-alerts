@@ -8,19 +8,24 @@ Includes:
   - 15m Swing-Structure Stop-Loss + UTC Session Volume Profile (POC / VAH / VAL)
   - BTC 15m Shock Guard + BTC UTC Intraday Bias Filter
   - Standard Taker Fees ONLY (GST excluded)
+  - Multi-channel Alerts: Telegram + Brevo Email (with optional Gmail SMTP fallback) + SMSGate SMS
   - Headless CLI flags (--once, --loop, --test-telegram, --no-snapshot) + Env Var Secrets
 Zero external dependencies — runs on GitHub Actions, Linux VPS, Windows, and Pydroid 3.
 """
 import argparse
+import base64
 import csv
 import json
 import math
 import os
+import smtplib
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
+from email.message import EmailMessage
 
 # ================= CONFIGURATION =================
 BASE_URL               = "https://api.india.delta.exchange"  # Live public API (read-only)
@@ -66,6 +71,11 @@ ENFORCE_SESSION_WINDOW = False
 SESSION_START_HHMM     = (13, 30)  # 01:30 PM IST (London open)
 SESSION_END_HHMM       = (23, 30)  # 11:30 PM IST (NY active hours)
 
+# Optional SMS Quiet Hours (IST) — True pauses SMS overnight while Telegram & Email stay 24/7
+SMS_QUIET_HOURS_ENABLED = False
+SMS_QUIET_START_HHMM    = (23, 30)  # 11:30 PM IST
+SMS_QUIET_END_HHMM      = (7, 0)    # 07:00 AM IST
+
 # Swing-Structure & ATR Stop-Loss Framing (15m candles)
 CANDLE_RESOLUTION      = "15m"
 ATR_PERIOD             = 14
@@ -87,10 +97,19 @@ MAX_TRADES_PER_DAY     = 3
 TAKER_FEE_PCT          = 0.05      # 0.05% per side (0.10% round-trip, GST excluded)
 REQUEST_DELAY_SEC      = 0.12      # Polite delay between candle calls
 
-# Telegram Alerts — reads from GitHub Secrets / Env Vars automatically.
-# IMPORTANT: NEVER paste real tokens directly into a PUBLIC GitHub repo!
+# Multi-Channel Alert Secrets — read from GitHub Secrets / Env Vars automatically.
+# IMPORTANT: NEVER paste real tokens/keys directly into a PUBLIC GitHub repo!
 TELEGRAM_BOT_TOKEN     = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID       = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+BREVO_API_KEY          = os.environ.get("BREVO_API_KEY", "").strip()
+BREVO_SENDER_EMAIL     = os.environ.get("BREVO_SENDER_EMAIL", "").strip()
+ALERT_EMAIL            = os.environ.get("ALERT_EMAIL", "").strip()
+GMAIL_USER             = os.environ.get("GMAIL_USER", "").strip()
+GMAIL_APP_PASSWORD     = os.environ.get("GMAIL_APP_PASSWORD", "").strip()
+SMSGATE_USER           = os.environ.get("SMSGATE_USER", "").strip()
+SMSGATE_PASS           = os.environ.get("SMSGATE_PASS", "").strip()
+ALERT_PHONE            = os.environ.get("ALERT_PHONE", "").strip()
+SMSGATE_SIM            = os.environ.get("SMSGATE_SIM", "").strip()
 # =================================================
 
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -112,6 +131,15 @@ def is_within_session(dt_ist: datetime) -> bool:
     if SESSION_START_HHMM <= SESSION_END_HHMM:
         return SESSION_START_HHMM <= cur <= SESSION_END_HHMM
     return cur >= SESSION_START_HHMM or cur <= SESSION_END_HHMM
+
+
+def is_sms_quiet_hour(dt_ist: datetime) -> bool:
+    if not SMS_QUIET_HOURS_ENABLED:
+        return False
+    cur = (dt_ist.hour, dt_ist.minute)
+    if SMS_QUIET_START_HHMM <= SMS_QUIET_END_HHMM:
+        return SMS_QUIET_START_HHMM <= cur <= SMS_QUIET_END_HHMM
+    return cur >= SMS_QUIET_START_HHMM or cur <= SMS_QUIET_END_HHMM
 
 
 def get_work_dir() -> str:
@@ -172,11 +200,30 @@ def fmt_price(price: float) -> str:
     return f"{price:.6f}"
 
 
-def send_telegram(message: str, verbose: bool = False) -> bool:
+# ================= MULTI-CHANNEL ALERTS =================
+
+def normalize_phones(raw: str) -> list:
+    phones = []
+    for part in raw.split(","):
+        p = part.strip().replace(" ", "").replace("-", "")
+        if not p:
+            continue
+        if p.startswith("+"):
+            phones.append(p)
+        elif len(p) == 10 and p.isdigit():
+            phones.append("+91" + p)
+        elif len(p) == 12 and p.startswith("91") and p.isdigit():
+            phones.append("+" + p)
+        else:
+            phones.append(p)
+    return phones
+
+
+def send_telegram(message: str, verbose: bool = False) -> str:
     if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
         if verbose:
-            print("[Error] TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID is empty.")
-        return False
+            print("[Warn] TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID is empty.")
+        return "Not Configured"
     try:
         url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
         data = urllib.parse.urlencode({
@@ -184,13 +231,146 @@ def send_telegram(message: str, verbose: bool = False) -> bool:
             "text": message,
         }).encode("utf-8")
         req = urllib.request.Request(url, data=data, method="POST")
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with urllib.request.urlopen(req, timeout=12) as resp:
             resp.read()
-        return True
+        return "OK"
     except Exception as exc:
         print(f"[Warn] Telegram alert failed: {exc}")
-        return False
+        return "FAILED"
 
+
+def send_email(subject: str, body: str, verbose: bool = False) -> str:
+    recipients = [e.strip() for e in ALERT_EMAIL.split(",") if e.strip()]
+    if not recipients:
+        return "Not Configured"
+
+    # Primary: Brevo Transactional REST API v3
+    if BREVO_API_KEY:
+        sender_email = BREVO_SENDER_EMAIL or recipients[0]
+        payload = {
+            "sender": {"name": "Crypto Perp Scanner v2", "email": sender_email},
+            "to": [{"email": e} for e in recipients],
+            "subject": subject,
+            "textContent": body,
+        }
+        try:
+            req = urllib.request.Request(
+                "https://api.brevo.com/v3/smtp/email",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={
+                    "api-key": BREVO_API_KEY,
+                    "content-type": "application/json",
+                    "accept": "application/json",
+                    "User-Agent": "DeltaPerpScanner/2.0",
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                resp.read()
+            print("[Info] Email sent via Brevo to ***")
+            return "OK"
+        except urllib.error.HTTPError as exc:
+            err_body = exc.read().decode("utf-8", errors="ignore")[:300]
+            print(f"[Warn] Brevo email failed (HTTP {exc.code}): {err_body}")
+            if not (GMAIL_USER and GMAIL_APP_PASSWORD):
+                return "FAILED"
+        except Exception as exc:
+            print(f"[Warn] Brevo email failed: {exc}")
+            if not (GMAIL_USER and GMAIL_APP_PASSWORD):
+                return "FAILED"
+
+    # Optional fallback: Gmail SMTP SSL
+    if GMAIL_USER and GMAIL_APP_PASSWORD:
+        try:
+            msg = EmailMessage()
+            msg["Subject"] = subject
+            msg["From"] = f"Crypto Perp Scanner v2 <{GMAIL_USER}>"
+            msg["To"] = ", ".join(recipients)
+            msg.set_content(body)
+            with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=15) as smtp:
+                smtp.login(GMAIL_USER, GMAIL_APP_PASSWORD)
+                smtp.send_message(msg)
+            print("[Info] Email sent via Gmail SMTP to ***")
+            return "OK"
+        except Exception as exc:
+            print(f"[Warn] Gmail SMTP failed: {exc}")
+            return "FAILED"
+
+    if verbose:
+        print("[Warn] ALERT_EMAIL set, but BREVO_API_KEY / GMAIL credentials are empty.")
+    return "Not Configured"
+
+
+def send_sms(message: str, verbose: bool = False, bypass_quiet: bool = False) -> str:
+    if not (SMSGATE_USER and SMSGATE_PASS and ALERT_PHONE):
+        return "Not Configured"
+
+    if not bypass_quiet and is_sms_quiet_hour(now_ist()):
+        print("[Info] SMS skipped (quiet hours active)")
+        return "Skipped"
+
+    phones = normalize_phones(ALERT_PHONE)
+    if not phones:
+        return "Not Configured"
+
+    sms_body = message.strip()
+    if len(sms_body) > 300:
+        sms_body = sms_body[:297] + "..."
+
+    payload = {
+        "textMessage": {"text": sms_body},
+        "phoneNumbers": phones,
+    }
+    sim_num = to_int(SMSGATE_SIM, 0)
+    if sim_num > 0:
+        payload["simNumber"] = sim_num
+
+    creds = base64.b64encode(f"{SMSGATE_USER}:{SMSGATE_PASS}".encode("utf-8")).decode("ascii")
+    try:
+        req = urllib.request.Request(
+            "https://api.sms-gate.app/3rdparty/v1/message",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "Authorization": f"Basic {creds}",
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+                "User-Agent": "DeltaPerpScanner/2.0",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            resp.read()
+        prefix = phones[0][:3] if phones[0].startswith("+") else ""
+        print(f"[Info] SMS queued via SMSGate to {prefix}***")
+        return "OK"
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="ignore")[:300]
+        print(f"[Warn] SMSGate failed (HTTP {exc.code}): {err_body}")
+        return "FAILED"
+    except Exception as exc:
+        print(f"[Warn] SMSGate failed: {exc}")
+        return "FAILED"
+
+
+def send_all_alerts(
+    subject: str,
+    message: str,
+    sms_text: str = None,
+    enable_sms: bool = True,
+    verbose: bool = False,
+    bypass_quiet: bool = False,
+) -> dict:
+    tg_st = send_telegram(message, verbose=verbose)
+    em_st = send_email(subject, message, verbose=verbose)
+    sms_st = (
+        send_sms(sms_text or message, verbose=verbose, bypass_quiet=bypass_quiet)
+        if enable_sms
+        else "Skipped"
+    )
+    return {"telegram": tg_st, "email": em_st, "sms": sms_st}
+
+
+# ================= DELTA EXCHANGE PUBLIC API =================
 
 def api_get(path: str, params: dict = None, timeout: int = 12):
     url = BASE_URL.rstrip("/") + path
@@ -1210,8 +1390,16 @@ def update_open_trades(ticker_map: dict, now_dt: datetime):
             "Net_USD": net_usd,
         })
         changed = True
-        print(f"EXIT [{status}] {t['Symbol']} {side} @ {fmt_price(exit_px)} | Net ${net_usd:+.2f}")
-        send_telegram(f"CRYPTO EXIT [{status}] {t['Symbol']} {side} @ {fmt_price(exit_px)} | Net ${net_usd:+.2f}")
+        exit_msg = (
+            f"CRYPTO EXIT [{status}] {t['Symbol']} {side} @ {fmt_price(exit_px)} "
+            f"| Net ${net_usd:+.2f} ({now_dt.strftime('%H:%M IST')})"
+        )
+        print(exit_msg)
+        send_all_alerts(
+            subject=f"Crypto Exit [{status}] {t['Symbol']} {side}",
+            message=exit_msg,
+            sms_text=exit_msg,
+        )
 
     if changed:
         write_csv_rows(TRADES_FILE, TRADE_COLS, trades)
@@ -1561,7 +1749,9 @@ def run_once(save_snapshot: bool = True):
     if triggers:
         print("\a")
         btc_hdr = f"BTC {btc_info['open_chg_pct']:+.2f}% ({btc_info['regime']})" if btc_info else "BTC N/A"
-        tg_lines = [f"DELTA PERP v2 ALERT ({ts}) | {btc_hdr}"]
+        alert_lines = [f"DELTA PERP v2 ALERT ({ts}) | {btc_hdr}"]
+        sms_lines = []
+        subj_syms = []
         print("\n*** CONFIRMED PERP TRIGGERS ***")
         for r in triggers:
             line = (
@@ -1571,12 +1761,74 @@ def run_once(save_snapshot: bool = True):
                 f"T1: {fmt_price(r['T1'])} | T2: {fmt_price(r['T2'])} | Fund:{r['Funding%']:+.4f}%"
             )
             print(line)
-            tg_lines.append(line)
-        send_telegram("\n\n".join(tg_lines))
+            alert_lines.append(line)
+            sms_lines.append(
+                f"{r['Action']} {r['Symbol']} (Sc {r['Score']}) "
+                f"E:{fmt_price(r['Entry'])} SL:{fmt_price(r['SL'])} T1:{fmt_price(r['T1'])} Qty:{r['Contracts']}"
+            )
+            subj_syms.append(f"{r['Side']} {r['Symbol']}")
+
+        subject = "Crypto Perp Alert: " + ", ".join(subj_syms[:3])
+        sms_body = f"DELTA PERP ({now_dt.strftime('%H:%M')}): " + " | ".join(sms_lines)
+        send_all_alerts(
+            subject=subject,
+            message="\n\n".join(alert_lines),
+            sms_text=sms_body,
+        )
 
     if save_snapshot:
         fname = save_snapshot_csv(results, now_dt)
         print(f"\nSaved: {fname}")
+
+
+def run_test_alerts():
+    ts = now_ist().strftime("%d-%b-%Y %H:%M:%S IST")
+    btc_line = "Delta API check skipped"
+    try:
+        raw_tickers = fetch_perp_tickers()
+        btc_raw = next(
+            (t for t in raw_tickers if str(t.get("symbol", "")).strip().upper() == "BTCUSD"),
+            None,
+        )
+        if btc_raw:
+            tk = extract_ticker_metrics(btc_raw)
+            btc_line = f"Delta API OK | BTCUSD: ${tk['Price']:.1f} ({tk['Chg24h%']:+.2f}%)"
+        else:
+            btc_line = f"Delta API OK | {len(raw_tickers)} live perps"
+    except Exception as exc:
+        btc_line = f"Delta API WARN ({exc})"
+
+    msg = (
+        f"CRYPTO PERP v2 CLOUD TEST ({ts})\n"
+        f"{btc_line}\n"
+        f"Rules: Score>={ENTRY_MIN_SCORE} | 4H+1H | CHOP<={MAX_CHOP_INDEX} | "
+        f"Risk ${int(MAX_RISK_PER_TRADE_USD)} | T1 {T1_RR}R / T2 {T2_RR}R"
+    )
+    sms_msg = f"CRYPTO PERP v2 TEST ({now_ist().strftime('%H:%M IST')}) | {btc_line}"
+    print(msg)
+
+    status = send_all_alerts(
+        subject="Crypto Perp v2 Cloud Test",
+        message=msg,
+        sms_text=sms_msg,
+        verbose=True,
+        bypass_quiet=True,
+    )
+    print(
+        f"Channel Status -> Telegram: {status['telegram']} | "
+        f"Email: {status['email']} | SMS: {status['sms']}"
+    )
+
+    failures = []
+    if status["telegram"] != "OK":
+        failures.append("Telegram (check TELEGRAM_BOT_TOKEN & TELEGRAM_CHAT_ID)")
+    if status["email"] == "FAILED":
+        failures.append("Email (check BREVO_API_KEY & ALERT_EMAIL)")
+    if status["sms"] == "FAILED":
+        failures.append("SMS (check SMSGATE_USER, SMSGATE_PASS & ALERT_PHONE)")
+
+    if failures:
+        raise RuntimeError("Alert channel test failed: " + "; ".join(failures))
 
 
 def wait_and_monitor(mins: int):
@@ -1630,7 +1882,7 @@ def parse_args():
     parser = argparse.ArgumentParser(description="Delta India Crypto Perp Scanner v2")
     parser.add_argument("--once", action="store_true", help="Run a single scan headlessly (no prompt)")
     parser.add_argument("--loop", type=int, metavar="MINS", help="Run headless auto-scan every MINS minutes")
-    parser.add_argument("--test-telegram", action="store_true", help="Send a test Telegram alert and exit")
+    parser.add_argument("--test-telegram", action="store_true", help="Test all configured alert channels (Telegram + Email + SMS) and exit")
     parser.add_argument("--no-snapshot", action="store_true", help="Skip creating timestamped snapshot CSVs")
     return parser.parse_args()
 
@@ -1639,16 +1891,8 @@ def main():
     args = parse_args()
 
     if args.test_telegram:
-        ts = now_ist().strftime("%Y-%m-%d %H:%M:%S IST")
-        ok = send_telegram(
-            f"Crypto Perp Scanner v2 connected!\nTime: {ts}\n24/7 Telegram alerts are active.",
-            verbose=True,
-        )
-        if ok:
-            print("[OK] Test Telegram message sent successfully.")
-            sys.exit(0)
-        print("[FAIL] Could not send Telegram message. Check TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID.")
-        sys.exit(1)
+        run_test_alerts()
+        return
 
     if args.once:
         run_once(save_snapshot=not args.no_snapshot)
