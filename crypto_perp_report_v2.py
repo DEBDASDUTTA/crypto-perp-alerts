@@ -1,12 +1,24 @@
 """Summarise crypto perpetual scanner v2 paper results (Cloud & Local Ready)."""
 import argparse
 import csv
+import json
 import os
 import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timedelta, timezone
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 CLOSED = ("SL", "T1", "TIME")
 MIN_SAMPLE = 30
+IST = timezone(timedelta(hours=5, minutes=30))
+
+TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+TELEGRAM_CHAT_ID   = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+BREVO_API_KEY      = os.environ.get("BREVO_API_KEY", "").strip()
+BREVO_SENDER_EMAIL = os.environ.get("BREVO_SENDER_EMAIL", "").strip()
+ALERT_EMAIL        = os.environ.get("ALERT_EMAIL", "").strip()
 
 
 def load(name):
@@ -107,9 +119,70 @@ def table(out, title, rows, group):
         out.append(line)
 
 
+def send_telegram_report(text: str):
+    if not (TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID):
+        return
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    chunks, buf = [], ""
+    for line in text.splitlines():
+        if len(buf) + len(line) + 1 > 3800:
+            chunks.append(buf)
+            buf = line
+        else:
+            buf = f"{buf}\n{line}" if buf else line
+    if buf:
+        chunks.append(buf)
+    for chunk in chunks:
+        try:
+            data = urllib.parse.urlencode({
+                "chat_id": TELEGRAM_CHAT_ID,
+                "text": chunk,
+            }).encode("utf-8")
+            req = urllib.request.Request(url, data=data, method="POST")
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                resp.read()
+        except Exception as exc:
+            print(f"[Warn] Report Telegram send failed: {exc}", file=sys.stderr)
+            break
+
+
+def send_email_report(subject: str, text: str):
+    recipients = [e.strip() for e in ALERT_EMAIL.split(",") if e.strip()]
+    if not (BREVO_API_KEY and recipients):
+        return
+    sender_email = BREVO_SENDER_EMAIL or recipients[0]
+    payload = {
+        "sender": {"name": "Crypto Perp Scanner v2", "email": sender_email},
+        "to": [{"email": e} for e in recipients],
+        "subject": subject,
+        "textContent": text,
+    }
+    try:
+        req = urllib.request.Request(
+            "https://api.brevo.com/v3/smtp/email",
+            data=json.dumps(payload).encode("utf-8"),
+            headers={
+                "api-key": BREVO_API_KEY,
+                "content-type": "application/json",
+                "accept": "application/json",
+                "User-Agent": "DeltaPerpScanner/2.0",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            resp.read()
+        print("[Info] Report email sent via Brevo to ***", file=sys.stderr)
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode("utf-8", errors="ignore")[:300]
+        print(f"[Warn] Report Brevo email failed (HTTP {exc.code}): {err_body}", file=sys.stderr)
+    except Exception as exc:
+        print(f"[Warn] Report Brevo email failed: {exc}", file=sys.stderr)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Crypto Perp Scanner v2 Report")
     parser.add_argument("--no-pause", action="store_true", help="Exit without waiting for Enter")
+    parser.add_argument("--notify", action="store_true", help="Send report to Telegram and Brevo Email")
     args = parser.parse_args()
 
     factors = {key(r): r for r in load("crypto_signals_log.csv")}
@@ -151,6 +224,11 @@ def main():
     print(text)
     with open(os.path.join(BASE, "crypto_report.txt"), "w", encoding="utf-8") as f:
         f.write(text)
+
+    if args.notify:
+        ts = datetime.now(IST).strftime("%d-%b-%Y %H:%M IST")
+        send_telegram_report(f"CRYPTO PERP v2 REPORT ({ts})\n{text}")
+        send_email_report(f"Crypto Perp v2 Paper Report ({ts})", text)
 
     if not args.no_pause and sys.stdin.isatty():
         input("\nPress Enter to close...")
