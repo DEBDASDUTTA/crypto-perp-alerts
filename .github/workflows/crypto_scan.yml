@@ -47,11 +47,18 @@ jobs:
           restore-keys: |
             scanner-state-
 
-      - name: Test Telegram connection
+      - name: Test Alert Channels (Telegram + Email + SMS)
         if: ${{ inputs.mode == 'test_telegram' }}
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          BREVO_API_KEY: ${{ secrets.BREVO_API_KEY }}
+          ALERT_EMAIL: ${{ secrets.ALERT_EMAIL }}
+          BREVO_SENDER_EMAIL: ${{ secrets.BREVO_SENDER_EMAIL }}
+          SMSGATE_USER: ${{ secrets.SMSGATE_USER }}
+          SMSGATE_PASS: ${{ secrets.SMSGATE_PASS }}
+          ALERT_PHONE: ${{ secrets.ALERT_PHONE }}
+          SMSGATE_SIM: ${{ secrets.SMSGATE_SIM }}
         run: python crypto_perp_scanner_v2.py --test-telegram
 
       - name: Run 24/7 Perpetual Scanner
@@ -59,14 +66,27 @@ jobs:
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          BREVO_API_KEY: ${{ secrets.BREVO_API_KEY }}
+          ALERT_EMAIL: ${{ secrets.ALERT_EMAIL }}
+          BREVO_SENDER_EMAIL: ${{ secrets.BREVO_SENDER_EMAIL }}
+          SMSGATE_USER: ${{ secrets.SMSGATE_USER }}
+          SMSGATE_PASS: ${{ secrets.SMSGATE_PASS }}
+          ALERT_PHONE: ${{ secrets.ALERT_PHONE }}
+          SMSGATE_SIM: ${{ secrets.SMSGATE_SIM }}
         run: python crypto_perp_scanner_v2.py --once --no-snapshot
 
-      - name: Print Paper-Trade Report
+      - name: Print & Send Paper-Trade Report
         if: ${{ inputs.mode == 'report' }}
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          BREVO_API_KEY: ${{ secrets.BREVO_API_KEY }}
+          ALERT_EMAIL: ${{ secrets.ALERT_EMAIL }}
+          BREVO_SENDER_EMAIL: ${{ secrets.BREVO_SENDER_EMAIL }}
         run: |
           {
             echo '```text'
-            python crypto_perp_report_v2.py --no-pause
+            python crypto_perp_report_v2.py --no-pause --notify
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
           cat crypto_report.txt
