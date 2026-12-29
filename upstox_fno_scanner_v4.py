@@ -12,20 +12,34 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
-# ================= CONFIGURATION (FINALIZED v4.2 — 5-YEAR GRID CHAMPION) =================
+# ================= CONFIGURATION (v4.3 — CE CHAMPION + QUALITY-ONLY PE) =================
 TOP_N_LIQUID_MOVERS     = 20      # Scan top 20 active F&O stocks by turnover
 MIN_ABS_MOVE_PCT        = 0.8     # Minimum % price move from previous close
 MIN_OPEN_MOVE_PCT       = 0.6     # Minimum % intraday move from today's Open (filters flat gaps)
-MAX_CHASE_MOVE_PCT      = 3.8     # Skip BUY NOW if stock already moved > 3.8% from prev close
+MAX_CHASE_MOVE_PCT      = 3.8     # CE: skip BUY NOW if stock already moved > 3.8% from prev close
 MIN_RUNWAY_PCT          = 1.2     # Skip trades blocked by an OI wall < 1.2% away
 MIN_SCORE_TO_SHOW       = 65      # Minimum score (out of 100) to display
-BUY_MIN_SCORE           = 80      # Minimum score for BUY NOW trigger
+BUY_MIN_SCORE           = 80      # CE minimum score for BUY NOW trigger
 AUTO_ROLL_DTE           = 6       # Auto-switch to next monthly expiry if <= 6 DTE
 
-# Direction Filter (5-Year Grid Winner: CE-Only achieved 5/5 green years, PF 1.59, OOS PF 1.50)
-# True  = live Telegram BUY alerts & paper_trades.csv fire on CE only; PE setups are logged silently as "PE PAPER" in rejected_tracking.csv
-# False = live Telegram BUY alerts fire on both CE and PE
-CE_ONLY_LIVE            = True
+# Direction Filter
+# True  = live alerts fire on CE only (PE logged silently as "PE PAPER")
+# False = live alerts fire on CE (5-yr Champion rules) + STRICT QUALITY-ONLY PE (bearish market rules)
+CE_ONLY_LIVE            = False
+
+# Strict Quality-Only PE Gate (applies ONLY to PE trades; CE keeps exact 5-yr Champion rules untouched)
+PE_QUALITY_ONLY         = True    # True = enforce stricter institutional quality & bearish-market filters on PE
+PE_REQUIRE_BEARISH_NIFTY = True   # True = PE live alerts fire ONLY when Nifty is bearish (OpenChg <= -0.40%), NOT on flat chop days
+PE_MIN_SCORE            = 85      # Higher conviction score required for PE (vs 80 for CE)
+PE_MAX_BUY_IV           = 30.0    # Stricter IV cap for PE (blocks panic-inflated put premiums & news crashes)
+PE_MIN_TURNOVER_CR      = 120.0   # Minimum Rs 120 Cr cash turnover (restricts PE to heavy institutional quality stocks)
+PE_MIN_ATM_OPT_VOL      = 300     # Minimum ATM Put volume (lots) — 50% deeper than CE
+PE_MIN_ATM_OPT_OI       = 300     # Minimum ATM Put OI (lots) — 50% deeper than CE
+PE_MAX_SPREAD_PCT       = 1.5     # Tighter ATM Put bid-ask spread cap (vs 2.0% for CE)
+PE_MAX_CHASE_MOVE_PCT   = 3.5     # Skip PE if stock already fell > 3.5% (avoids short-covering bounces)
+PE_MIN_RUNWAY_PCT       = 1.8     # Require >= 1.8% clean runway to nearest Put OI support wall (vs 1.5% for CE)
+PE_REQUIRE_CALL_WRITING = True    # Require active Call writing / Put unwinding near ATM (institutional bearish confirmation)
+PE_MAX_TRADES_PER_DAY   = 2       # Cap live PE trades at max 2/day (within MAX_TRADES_PER_DAY=3 total)
 
 # Market Bias Filter (Nifty 50 Intraday Move from Today's Open — FLAT stays enabled!)
 ENFORCE_NIFTY_BIAS      = True    # True = block counter-trend trades when Nifty trends intraday
@@ -237,7 +251,7 @@ def send_email(subject: str, body: str):
     if BREVO_API_KEY and recipients:
         sender_email = BREVO_SENDER_EMAIL or recipients[0]
         payload = {
-            "sender": {"name": "NSE F&O Scanner v4.2", "email": sender_email},
+            "sender": {"name": "NSE F&O Scanner v4.3", "email": sender_email},
             "to": [{"email": r} for r in recipients],
             "subject": subject,
             "textContent": body,
@@ -250,7 +264,7 @@ def send_email(subject: str, body: str):
                     "api-key": BREVO_API_KEY,
                     "content-type": "application/json",
                     "accept": "application/json",
-                    "User-Agent": "UpstoxFnOScanner/4.2",
+                    "User-Agent": "UpstoxFnOScanner/4.3",
                 },
                 method="POST",
             )
@@ -275,7 +289,7 @@ def send_email(subject: str, body: str):
         try:
             em = EmailMessage()
             em["Subject"] = subject
-            em["From"] = f"NSE F&O Scanner v4.2 <{GMAIL_USER}>"
+            em["From"] = f"NSE F&O Scanner v4.3 <{GMAIL_USER}>"
             em["To"] = ", ".join(recipients)
             em.set_content(body)
             with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=15) as smtp:
@@ -318,7 +332,7 @@ def send_sms(text: str):
                 "Authorization": f"Basic {auth_b64}",
                 "Content-Type": "application/json",
                 "Accept": "application/json",
-                "User-Agent": "UpstoxFnOScanner/4.2",
+                "User-Agent": "UpstoxFnOScanner/4.3",
             },
             method="POST",
         )
@@ -365,7 +379,7 @@ def upstox_get(path: str, params: dict = None, require_auth: bool = True, timeou
 
     headers = {
         "Accept": "application/json",
-        "User-Agent": "Mozilla/5.0 (compatible; UpstoxFnOScanner/4.2)",
+        "User-Agent": "Mozilla/5.0 (compatible; UpstoxFnOScanner/4.3)",
     }
     if require_auth:
         headers["Authorization"] = f"Bearer {token}"
@@ -989,6 +1003,16 @@ def score_and_build_order(
     else:
         score += 2
 
+    # Side-specific thresholds (CE keeps 5-yr Champion rules; PE enforces strict Quality-Only rules)
+    is_pe_strict = (direction == "PE" and PE_QUALITY_ONLY)
+    eff_min_score  = PE_MIN_SCORE if is_pe_strict else BUY_MIN_SCORE
+    eff_max_iv     = PE_MAX_BUY_IV if is_pe_strict else MAX_BUY_IV
+    eff_max_spread = PE_MAX_SPREAD_PCT if is_pe_strict else MAX_SPREAD_PCT
+    eff_min_vol    = PE_MIN_ATM_OPT_VOL if is_pe_strict else MIN_ATM_OPT_VOL
+    eff_min_oi     = PE_MIN_ATM_OPT_OI if is_pe_strict else MIN_ATM_OPT_OI
+    eff_max_chase  = PE_MAX_CHASE_MOVE_PCT if is_pe_strict else MAX_CHASE_MOVE_PCT
+    eff_min_runway = PE_MIN_RUNWAY_PCT if is_pe_strict else 1.5
+
     # Option Price Floor, Liquidity & Spread Gate
     spread_pct = oc["Spread%"]
     opt_vol = oc["Opt_Vol"]
@@ -999,16 +1023,29 @@ def score_and_build_order(
     liq_issues = []
     if spread_pct < 0:
         liq_issues.append("NoBidAsk")
-    if spread_pct > MAX_SPREAD_PCT:
-        liq_issues.append(f"Spr>{MAX_SPREAD_PCT}%")
-    if opt_vol < MIN_ATM_OPT_VOL:
-        liq_issues.append(f"Vol<{MIN_ATM_OPT_VOL}")
-    if opt_oi < MIN_ATM_OPT_OI:
-        liq_issues.append(f"OI<{MIN_ATM_OPT_OI}")
+    if spread_pct > eff_max_spread:
+        liq_issues.append(f"Spr>{eff_max_spread}%")
+    if opt_vol < eff_min_vol:
+        liq_issues.append(f"Vol<{eff_min_vol}")
+    if opt_oi < eff_min_oi:
+        liq_issues.append(f"OI<{eff_min_oi}")
     ref_px = entry_px if entry_px > 0 else ltp
     if MIN_OPTION_PRICE > 0 and (ref_px <= 0 or ref_px < MIN_OPTION_PRICE):
         liq_issues.append(f"Px<{MIN_OPTION_PRICE:.0f}")
+    if is_pe_strict and row["Turnover_Cr"] < PE_MIN_TURNOVER_CR:
+        liq_issues.append(f"Turn<{int(PE_MIN_TURNOVER_CR)}Cr")
     opt_liq_ok = len(liq_issues) == 0
+
+    pe_writing_ok = (
+        (not is_pe_strict)
+        or (not PE_REQUIRE_CALL_WRITING)
+        or ((ce_doi > pe_doi and ce_doi > 0) or (pe_doi < 0 and ce_doi >= 0))
+    )
+    pe_bear_nifty_ok = (
+        (not is_pe_strict)
+        or (not PE_REQUIRE_BEARISH_NIFTY)
+        or (nifty_align == "WITH")
+    )
 
     sl_px   = round_tick(entry_px * (1.0 - SL_PCT)) if entry_px > 0 else 0.0
     be_px   = round_tick(entry_px * (1.0 + BE_TRIGGER_PCT)) if (entry_px > 0 and BE_TRIGGER_PCT > 0) else 0.0
@@ -1021,21 +1058,23 @@ def score_and_build_order(
     )
 
     strong_pos  = (direction == "CE" and row["RangePos"] >= 0.80) or (direction == "PE" and row["RangePos"] <= 0.20)
-    not_chasing = abs_chg <= MAX_CHASE_MOVE_PCT
+    not_chasing = abs_chg <= eff_max_chase
 
     prev = prev_stocks.get(row["Symbol"])
-    structure_ok = strong_pos and open_aligned and not_chasing and runway_pct >= 1.5
-    base_qualified = score >= BUY_MIN_SCORE and structure_ok
+    structure_ok = strong_pos and open_aligned and not_chasing and runway_pct >= eff_min_runway and pe_writing_ok
+    base_qualified = score >= eff_min_score and structure_ok
 
     spot_confirmed = False
     opt_confirmed = False
 
     if not nifty_bias_ok and structure_ok and score >= MIN_SCORE_TO_SHOW:
         action = "AGAINST NIFTY"
+    elif is_pe_strict and not pe_bear_nifty_ok and structure_ok and score >= MIN_SCORE_TO_SHOW:
+        action = "PE NEED BEAR"
     elif base_qualified:
         if not opt_liq_ok:
             action = "ILLIQUID"
-        elif prev and prev.get("Bias") == direction and prev.get("Score", 0) >= BUY_MIN_SCORE:
+        elif prev and prev.get("Bias") == direction and prev.get("Score", 0) >= eff_min_score:
             prev_spot = to_float(prev.get("Spot"))
             prev_ltp  = to_float(prev.get("ATM_LTP"))
             same_now = 0.0
@@ -1052,7 +1091,7 @@ def score_and_build_order(
             if spot_confirmed and opt_confirmed:
                 if not in_trade_window:
                     action = "OUT OF TIME"
-                elif iv > MAX_BUY_IV:
+                elif iv > eff_max_iv:
                     action = "SKIP HIGH IV"
                 elif CE_ONLY_LIVE and direction == "PE":
                     action = "PE PAPER"
@@ -1075,23 +1114,29 @@ def score_and_build_order(
         why.append(f"against Nifty (open {nifty_open_chg:+.2f}%)")
         if not opt_liq_ok:
             why.append(",".join(liq_issues))
+    elif action == "PE NEED BEAR":
+        why.append(f"Nifty flat ({nifty_open_chg:+.2f}%); PE requires Nifty <= -{NIFTY_BIAS_PCT:.2f}%")
     elif action == "SKIP":
         if not nifty_bias_ok:
             why.append(f"against Nifty (open {nifty_open_chg:+.2f}%)")
-        if score < BUY_MIN_SCORE:
-            why.append(f"score {score}<{BUY_MIN_SCORE}")
+        if is_pe_strict and not pe_bear_nifty_ok:
+            why.append(f"PE needs bearish Nifty ({nifty_open_chg:+.2f}%)")
+        if score < eff_min_score:
+            why.append(f"score {score}<{eff_min_score}")
         if not strong_pos:
             why.append(f"range {row['RangePos']:.2f} needs " + (">=0.80" if direction == "CE" else "<=0.20"))
         if not open_aligned:
             why.append(f"open move {open_chg:+.2f}% too small")
         if not not_chasing:
-            why.append(f"already moved {abs_chg:.1f}%")
-        if runway_pct < 1.5:
-            why.append(f"wall only {runway_pct:.1f}% away")
+            why.append(f"already moved {abs_chg:.1f}%>{eff_max_chase:.1f}%")
+        if runway_pct < eff_min_runway:
+            why.append(f"wall only {runway_pct:.1f}%<{eff_min_runway:.1f}% away")
+        if not pe_writing_ok:
+            why.append("no active Call writing near ATM")
     elif action == "ILLIQUID":
         why.append(",".join(liq_issues))
     elif action == "SKIP HIGH IV":
-        why.append(f"IV {iv:.1f}%>{MAX_BUY_IV:.0f}%")
+        why.append(f"IV {iv:.1f}%>{eff_max_iv:.0f}%")
     elif action == "PE PAPER":
         why.append("CE_ONLY_LIVE=True (tracked silently)")
     elif action == "WATCH 1/2":
@@ -1343,10 +1388,13 @@ def apply_risk_rules(results: list, master_stocks: dict, now: datetime, log_pape
         per_lot = (r["Entry"] - r["SL"]) * lot
         lots = int(MAX_RISK_PER_TRADE // per_lot) if per_lot > 0 else 0
 
+        pe_today = sum(1 for t in todays if t.get("Bias") == "PE")
         if any(t["Symbol"] == r["Symbol"] for t in todays):
             r["Action"] = "ALREADY TAKEN"
         elif len(todays) >= MAX_TRADES_PER_DAY:
             r["Action"] = "DAY LIMIT"
+        elif r["Bias"] == "PE" and PE_QUALITY_ONLY and PE_MAX_TRADES_PER_DAY > 0 and pe_today >= PE_MAX_TRADES_PER_DAY:
+            r["Action"] = "PE DAY LIMIT"
         elif lot <= 0:
             r["Action"] = "NO LOT SIZE"
         elif lots < 1:
@@ -1429,12 +1477,20 @@ def run_report(send_tg: bool = True):
     pe_paper = [r for r in rej_closed if r.get("Action") == "PE PAPER"]
     pe_t1 = [r for r in pe_paper if r["Status"] == "T1"]
 
-    mode_lbl = "CE-ONLY" if CE_ONLY_LIVE else "CE+PE"
+    ce_cl = [t for t in closed if t.get("Bias") == "CE"]
+    pe_cl = [t for t in closed if t.get("Bias") == "PE"]
+    ce_net = sum(to_float(t["Net_Rs"]) for t in ce_cl)
+    pe_net = sum(to_float(t["Net_Rs"]) for t in pe_cl)
+    ce_wr = (sum(1 for t in ce_cl if to_float(t["Net_Rs"]) > 0) / len(ce_cl) * 100.0) if ce_cl else 0.0
+    pe_wr = (sum(1 for t in pe_cl if to_float(t["Net_Rs"]) > 0) / len(pe_cl) * 100.0) if pe_cl else 0.0
+
+    mode_lbl = "CE-ONLY" if CE_ONLY_LIVE else ("CE+QualityPE" if PE_QUALITY_ONLY else "CE+PE")
     lines = [
-        f"NSE F&O v4.2 PAPER REPORT ({mode_lbl} | IV<={int(MAX_BUY_IV)}% | BE+20%) — {now_ist().strftime('%d-%b %H:%M IST')}",
+        f"NSE F&O v4.3 PAPER REPORT ({mode_lbl} | BE+20%) — {now_ist().strftime('%d-%b %H:%M IST')}",
         f"Closed: {len(closed)} (T1:{t1_c} BE:{be_c} SL:{sl_c} TM:{tm_c}) | Open: {len(open_t)}",
         f"Wins: {len(wins)} ({wr:.1f}%) | Net P&L: Rs {net_rs:+.2f}",
-        f"PE Paper Tracked: {len(pe_paper)} closed ({len(pe_t1)} hit T1) | All Rejects: {len(rej_closed)} ({len(rej_t1)} T1)",
+        f"Split -> CE: {len(ce_cl)} ({ce_wr:.0f}%W, Rs {ce_net:+.0f}) | PE: {len(pe_cl)} ({pe_wr:.0f}%W, Rs {pe_net:+.0f})",
+        f"PE Paper Tracked: {len(pe_paper)} closed ({len(pe_t1)} T1) | All Rejects: {len(rej_closed)} ({len(rej_t1)} T1)",
     ]
     if open_t:
         lines.append(
@@ -1446,7 +1502,7 @@ def run_report(send_tg: bool = True):
     report = "\n".join(lines)
     print("\n" + report)
     if send_tg:
-        send_alerts(f"NSE F&O v4.2 Report ({now_ist().strftime('%d-%b')})", report, event="REPORT")
+        send_alerts(f"NSE F&O v4.3 Report ({now_ist().strftime('%d-%b')})", report, event="REPORT")
 
 
 def run_test_telegram():
@@ -1464,11 +1520,13 @@ def run_test_telegram():
         nifty_msg = f"Upstox ERROR: {exc}"
         print(f"[Error] {nifty_msg}")
 
-    cfg_lbl = f"Rules: {'CE-Only' if CE_ONLY_LIVE else 'CE+PE'} | IV<={int(MAX_BUY_IV)}% | MinPx Rs {int(MIN_OPTION_PRICE)} | SL -20% / T1 +30% / BE +20%"
-    msg = f"NSE F&O v4.2 CLOUD TEST ({ts})\n{nifty_msg}\n{cfg_lbl}"
-    sms_msg = f"F&O v4.2 TEST ({now.strftime('%H:%M')} IST): {nifty_msg} | CE-Only IV<=33% BE+20%"
+    mode_tag = "CE-Only" if CE_ONLY_LIVE else ("CE+QualityPE" if PE_QUALITY_ONLY else "CE+PE")
+    pe_note = f" | PE: Sc>={PE_MIN_SCORE}, IV<={int(PE_MAX_BUY_IV)}%, Turn>={int(PE_MIN_TURNOVER_CR)}Cr, BearNifty" if (not CE_ONLY_LIVE and PE_QUALITY_ONLY) else ""
+    cfg_lbl = f"Rules: {mode_tag} | CE IV<={int(MAX_BUY_IV)}%{pe_note} | SL -20% / T1 +30% / BE +20%"
+    msg = f"NSE F&O v4.3 CLOUD TEST ({ts})\n{nifty_msg}\n{cfg_lbl}"
+    sms_msg = f"F&O v4.3 TEST ({now.strftime('%H:%M')} IST): {nifty_msg} | {mode_tag} BE+20%"
     print(msg)
-    status = send_alerts("NSE F&O v4.2 Cloud Test", msg, sms_text=sms_msg, event="TEST")
+    status = send_alerts("NSE F&O v4.3 Cloud Test", msg, sms_text=sms_msg, event="TEST")
     lbl = lambda v: "OK" if v is True else ("FAILED" if v is False else "Not Configured")
     print(f"Channel Status -> Telegram: {lbl(status['telegram'])} | Email: {lbl(status['email'])} | SMS: {lbl(status['sms'])}")
     if not status["telegram"]:
@@ -1509,7 +1567,8 @@ def run_once(expiry_mode: str = "auto", test_scan: bool = False):
         state_msg = "Scan 1/2 baseline"
 
     win_msg = "TEST OVERRIDE" if test_scan else ("OPEN" if in_window else "LOCKED (outside 09:35-14:15)")
-    mode_msg = f"{'CE-ONLY' if CE_ONLY_LIVE else 'CE+PE'} | IV<={int(MAX_BUY_IV)}% | MinPx>=Rs{int(MIN_OPTION_PRICE)} | BE+20%"
+    mode_tag = "CE-ONLY" if CE_ONLY_LIVE else ("CE+QualityPE" if PE_QUALITY_ONLY else "CE+PE")
+    mode_msg = f"{mode_tag} | CE:Sc>={BUY_MIN_SCORE}/IV<={int(MAX_BUY_IV)}% | PE:Sc>={PE_MIN_SCORE}/IV<={int(PE_MAX_BUY_IV)}%/Turn>={int(PE_MIN_TURNOVER_CR)}Cr | BE+20%"
     print(f"\n[{ts}] {state_msg} | Window: {win_msg} | {mode_msg}")
 
     master = load_fno_master(now)
@@ -1589,7 +1648,8 @@ def run_once(expiry_mode: str = "auto", test_scan: bool = False):
         "BUY NOW": 0,
         "BUY (CHK IV)": 1,
         "PE PAPER": 2,
-        "WATCH 1/2": 3,
+        "PE NEED BEAR": 3,
+        "WATCH 1/2": 4,
         "HOLD/FLAT": 4,
         "OUT OF TIME": 5,
         "SKIP HIGH IV": 6,
@@ -1603,7 +1663,7 @@ def run_once(expiry_mode: str = "auto", test_scan: bool = False):
     pe_list = [r for r in results if r["Bias"] == "PE"][:5]
 
     print_mobile_cards("BULLISH (CE) — LIVE ALERTS ACTIVE", ce_list)
-    pe_hdr = "BEARISH (PE) — SILENT PAPER TRACKING ONLY" if CE_ONLY_LIVE else "BEARISH (PE) — LIVE ALERTS ACTIVE"
+    pe_hdr = "BEARISH (PE) — SILENT PAPER TRACKING ONLY" if CE_ONLY_LIVE else ("BEARISH (PE) — QUALITY-ONLY LIVE ALERTS ACTIVE" if PE_QUALITY_ONLY else "BEARISH (PE) — LIVE ALERTS ACTIVE")
     print_mobile_cards(pe_hdr, pe_list)
 
     buy_alerts = [r for r in results if r["Action"] in ("BUY NOW", "BUY (CHK IV)")]
@@ -1613,9 +1673,11 @@ def run_once(expiry_mode: str = "auto", test_scan: bool = False):
         print("\n*** CONFIRMED BUY TRIGGERS ***")
         for r in buy_alerts:
             be_str = f" | BE@+20%: {r['BE_Px']:.2f}" if r.get("BE_Px") else ""
-            iv_warn = " (Verify IV<=33%!)" if r["Action"] == "BUY (CHK IV)" else ""
+            iv_cap_lbl = int(PE_MAX_BUY_IV) if (r["Bias"] == "PE" and PE_QUALITY_ONLY) else int(MAX_BUY_IV)
+            iv_warn = f" (Verify IV<={iv_cap_lbl}%!)" if r["Action"] == "BUY (CHK IV)" else ""
+            side_badge = " [QUALITY PE]" if (r["Bias"] == "PE" and PE_QUALITY_ONLY) else ""
             line = (
-                f"[{r['Action']}] {r['Symbol']} {r['Play']} ({r['Expiry']}) | Nft:{r['NiftyAlign']}{iv_warn}\n"
+                f"[{r['Action']}]{side_badge} {r['Symbol']} {r['Play']} ({r['Expiry']}) | Nft:{r['NiftyAlign']}{iv_warn}\n"
                 f"Qty: {r['Lots']} x {r['LotSize']} | Limit: {r['Entry']:.2f} | OptSL: {r['SL']:.2f}{be_str}\n"
                 f"T1(+30%): {r['T1']:.2f} | T2(+40%): {r['T2']:.2f} | SpotRef: {r['SpotSL']:.2f}\n"
                 f"IV:{r['IV%']}% | Spr:{r['Spread%']}% | Sc:{r['Score']}"
@@ -1683,7 +1745,7 @@ def loop_mode(expiry_mode: str, mins: int):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="NSE F&O Scanner v4.2 (Upstox Analytics API — 5-Yr Grid Optimized)")
+    parser = argparse.ArgumentParser(description="NSE F&O Scanner v4.3 (Upstox Analytics API — 5-Yr Grid Optimized)")
     parser.add_argument("--once", action="store_true", help="Run a single cloud scan (respects market hours & holidays)")
     parser.add_argument("--test-telegram", action="store_true", help="Verify Upstox token & Telegram alert")
     parser.add_argument("--test-scan", action="store_true", help="Run one live scan ignoring market-hour/holiday lock")
@@ -1705,8 +1767,8 @@ def main():
         return
 
     print("=" * 48)
-    print("  NSE F&O SCANNER v4.2 (UPSTOX ANALYTICS API)")
-    print(f"  Mode: {'CE-ONLY' if CE_ONLY_LIVE else 'CE+PE'} | IV<={int(MAX_BUY_IV)}% | MinPx>=Rs{int(MIN_OPTION_PRICE)} | BE+20%")
+    print("  NSE F&O SCANNER v4.3 (UPSTOX ANALYTICS API)")
+    print(f"  Mode: {'CE-ONLY' if CE_ONLY_LIVE else ('CE+QualityPE' if PE_QUALITY_ONLY else 'CE+PE')} | CE IV<={int(MAX_BUY_IV)}% | PE IV<={int(PE_MAX_BUY_IV)}% | BE+20%")
     print("=" * 48)
     print("[1] Single Scan (Auto Expiry)")
     print("[2] Live Auto-Scan 10m (Auto Expiry)")
