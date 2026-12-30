@@ -13,7 +13,7 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 
 # ================= CONFIGURATION (v4.3 — CE CHAMPION + QUALITY-ONLY PE) =================
-TOP_N_LIQUID_MOVERS     = 20      # Scan top 20 active F&O stocks by turnover
+TOP_N_LIQUID_MOVERS     = 0       # 0 = scan ALL active F&O stocks (no top-N cap)
 MIN_ABS_MOVE_PCT        = 0.8     # Minimum % price move from previous close
 MIN_OPEN_MOVE_PCT       = 0.6     # Minimum % intraday move from today's Open (filters flat gaps)
 MAX_CHASE_MOVE_PCT      = 3.8     # CE: skip BUY NOW if stock already moved > 3.8% from prev close
@@ -39,7 +39,7 @@ PE_MAX_SPREAD_PCT       = 1.5     # Tighter ATM Put bid-ask spread cap (vs 2.0% 
 PE_MAX_CHASE_MOVE_PCT   = 3.5     # Skip PE if stock already fell > 3.5% (avoids short-covering bounces)
 PE_MIN_RUNWAY_PCT       = 1.8     # Require >= 1.8% clean runway to nearest Put OI support wall (vs 1.5% for CE)
 PE_REQUIRE_CALL_WRITING = True    # Require active Call writing / Put unwinding near ATM (institutional bearish confirmation)
-PE_MAX_TRADES_PER_DAY   = 2       # Cap live PE trades at max 2/day (within MAX_TRADES_PER_DAY=3 total)
+PE_MAX_TRADES_PER_DAY   = 0       # 0 = unlimited eligible PE trades per day
 
 # Market Bias Filter (Nifty 50 Intraday Move from Today's Open — FLAT stays enabled!)
 ENFORCE_NIFTY_BIAS      = True    # True = block counter-trend trades when Nifty trends intraday
@@ -75,9 +75,9 @@ REQUEST_DELAY_SEC       = 0.20    # Polite delay between Upstox option chain cal
 SQUARE_OFF_HHMM         = (15, 10)  # Time exit for open paper trades
 EXIT_CHECK_MINS         = 1         # Local loop: open paper trades check interval
 REJECT_CHECK_MINS       = 3         # Local loop: rejected/PE-paper setups check interval
-MAX_RISK_PER_TRADE      = 3000      # Rupees lost if the option SL is hit
-MAX_DAILY_LOSS          = 6000      # No new signals after this realised + open risk loss
-MAX_TRADES_PER_DAY      = 3         # 3/day beat 2/day across 64% of CE-only 5-year pairs
+MAX_RISK_PER_TRADE      = 0         # 0 = no per-trade SL/margin restriction (defaults to 1 lot)
+MAX_DAILY_LOSS          = 0         # 0 = no daily loss/SL-risk restriction
+MAX_TRADES_PER_DAY      = 0         # 0 = unlimited eligible trades per day
 FLAT_CHARGES_RS         = 60        # Conservative round-trip fixed fees estimate
 TURNOVER_CHARGES_PCT    = 0.15      # Conservative % estimate (covers post-Apr-2026 0.15% sell STT + txn + GST)
 
@@ -692,7 +692,7 @@ def get_liquid_fno_movers(master_stocks: dict, quotes_map: dict, banned_syms: se
     ban_note = f" | {skipped_ban} in F&O Ban skipped" if skipped_ban else ""
     print(f"Fetched {fetched} F&O | {len(records)} moved >= {MIN_ABS_MOVE_PCT}%{ban_note}")
     records.sort(key=lambda x: x["Turnover_Cr"], reverse=True)
-    return records[:TOP_N_LIQUID_MOVERS]
+    return records[:TOP_N_LIQUID_MOVERS] if TOP_N_LIQUID_MOVERS > 0 else records
 
 
 def extract_upstox_option_metrics(side: dict, lot_size: int) -> dict:
@@ -823,20 +823,58 @@ def load_prev_state():
         today_str = now_ist().strftime("%Y-%m-%d")
         if state.get("date") != today_str:
             return {}, -1.0
-        elapsed_mins = (time.time() - float(state.get("ts", 0))) / 60.0
-        if MIN_CONFIRM_MINS <= elapsed_mins <= MAX_CONFIRM_MINS:
-            return state.get("stocks", {}), elapsed_mins
-        return {}, elapsed_mins
+        now_ts = time.time()
+        file_ts = to_float(state.get("ts"))
+        elapsed_mins = (now_ts - file_ts) / 60.0 if file_ts > 0 else -1.0
+        valid_stocks = {}
+        for sym, rec in (state.get("stocks") or {}).items():
+            if not isinstance(rec, dict):
+                continue
+            anchor_ts = to_float(rec.get("ts"), file_ts)
+            if anchor_ts <= 0:
+                continue
+            age_mins = (now_ts - anchor_ts) / 60.0
+            if 0.0 <= age_mins <= MAX_CONFIRM_MINS:
+                entry = dict(rec)
+                entry["ts"] = anchor_ts
+                valid_stocks[sym] = entry
+        return valid_stocks, elapsed_mins
     except Exception:
         return {}, -1.0
 
 
-def save_current_state(results: list):
-    payload = {
-        "date": now_ist().strftime("%Y-%m-%d"),
-        "ts": time.time(),
-        "stocks": {
-            r["Symbol"]: {
+def save_current_state(prev_stocks: dict, results: list):
+    """Preserve each qualified stock's original sticky anchor for up to MAX_CONFIRM_MINS."""
+    now_ts = time.time()
+    merged = {}
+    for sym, rec in (prev_stocks or {}).items():
+        anchor_ts = to_float(rec.get("ts"))
+        if anchor_ts > 0 and 0.0 <= (now_ts - anchor_ts) / 60.0 <= MAX_CONFIRM_MINS:
+            merged[sym] = dict(rec)
+
+    anchorable_actions = {
+        "WATCH 1/2", "HOLD/FLAT", "BUY NOW", "BUY (CHK IV)",
+        "OUT OF TIME", "SKIP HIGH IV", "PE PAPER",
+    }
+    for r in results:
+        if r.get("Action") not in anchorable_actions:
+            continue
+        sym = r["Symbol"]
+        old = merged.get(sym)
+        old_ts = to_float(old.get("ts")) if old else 0.0
+        old_valid = bool(
+            old
+            and old.get("Bias") == r["Bias"]
+            and old_ts > 0
+            and 0.0 <= (now_ts - old_ts) / 60.0 <= MAX_CONFIRM_MINS
+        )
+        if old_valid:
+            # Keep original Spot, ATM_LTP, Strike, Expiry & timestamp so HOLD/FLAT never resets baseline
+            old["Score"] = max(to_int(old.get("Score")), to_int(r.get("Score")))
+            merged[sym] = old
+        else:
+            merged[sym] = {
+                "ts": now_ts,
                 "Bias": r["Bias"],
                 "Spot": r["Spot"],
                 "Score": r["Score"],
@@ -844,8 +882,11 @@ def save_current_state(results: list):
                 "Strike": r["Strike"],
                 "Expiry": r["Expiry"],
             }
-            for r in results
-        },
+
+    payload = {
+        "date": now_ist().strftime("%Y-%m-%d"),
+        "ts": now_ts,
+        "stocks": merged,
     }
     with open(STATE_FILE, "w", encoding="utf-8") as f:
         json.dump(payload, f, indent=2)
@@ -1074,7 +1115,12 @@ def score_and_build_order(
     elif base_qualified:
         if not opt_liq_ok:
             action = "ILLIQUID"
-        elif prev and prev.get("Bias") == direction and prev.get("Score", 0) >= eff_min_score:
+        elif (
+            prev
+            and prev.get("Bias") == direction
+            and prev.get("Score", 0) >= eff_min_score
+            and MIN_CONFIRM_MINS <= ((time.time() - to_float(prev.get("ts"))) / 60.0) <= MAX_CONFIRM_MINS
+        ):
             prev_spot = to_float(prev.get("Spot"))
             prev_ltp  = to_float(prev.get("ATM_LTP"))
             same_now = 0.0
@@ -1386,20 +1432,18 @@ def apply_risk_rules(results: list, master_stocks: dict, now: datetime, log_pape
         )
         lot = (master_stocks.get(r["Symbol"]) or {}).get("lot_size", 0)
         per_lot = (r["Entry"] - r["SL"]) * lot
-        lots = int(MAX_RISK_PER_TRADE // per_lot) if per_lot > 0 else 0
+        lots = max(1, int(MAX_RISK_PER_TRADE // per_lot)) if (MAX_RISK_PER_TRADE > 0 and per_lot > 0) else 1
 
         pe_today = sum(1 for t in todays if t.get("Bias") == "PE")
         if any(t["Symbol"] == r["Symbol"] for t in todays):
             r["Action"] = "ALREADY TAKEN"
-        elif len(todays) >= MAX_TRADES_PER_DAY:
+        elif MAX_TRADES_PER_DAY > 0 and len(todays) >= MAX_TRADES_PER_DAY:
             r["Action"] = "DAY LIMIT"
         elif r["Bias"] == "PE" and PE_QUALITY_ONLY and PE_MAX_TRADES_PER_DAY > 0 and pe_today >= PE_MAX_TRADES_PER_DAY:
             r["Action"] = "PE DAY LIMIT"
         elif lot <= 0:
             r["Action"] = "NO LOT SIZE"
-        elif lots < 1:
-            r["Action"] = "OVER RISK"
-        elif -realised + open_risk + lots * per_lot > MAX_DAILY_LOSS:
+        elif MAX_DAILY_LOSS > 0 and (-realised + open_risk + lots * per_lot > MAX_DAILY_LOSS):
             r["Action"] = "DAY LOSS LIMIT"
         else:
             r.update({"Lots": lots, "LotSize": lot, "Risk_Rs": lots * per_lot})
@@ -1560,9 +1604,7 @@ def run_once(expiry_mode: str = "auto", test_scan: bool = False):
     prev_stocks, elapsed = load_prev_state()
 
     if prev_stocks:
-        state_msg = f"2-Scan ACTIVE (vs {elapsed:.1f}m ago)"
-    elif 0 <= elapsed < MIN_CONFIRM_MINS:
-        state_msg = f"Wait >= {int(MIN_CONFIRM_MINS)}m for confirm"
+        state_msg = f"2-Scan STICKY ({len(prev_stocks)} anchor(s) active)"
     else:
         state_msg = "Scan 1/2 baseline"
 
@@ -1608,7 +1650,7 @@ def run_once(expiry_mode: str = "auto", test_scan: bool = False):
         bias_flag = nifty_info["regime"] if ENFORCE_NIFTY_BIAS else f"{nifty_info['regime']} [filter OFF]"
         nifty_txt = f"{nifty_info['chg_pct']:+.2f}% (Opn:{nifty_info['open_chg_pct']:+.2f}% -> {bias_flag})"
     print(f"Nifty: {nifty_txt}")
-    print(f"Scanning Upstox Option Chains for top {len(movers)} liquid movers...")
+    print(f"Scanning Upstox Option Chains for all {len(movers)} active F&O movers...")
 
     results = []
     exp_header = ""
@@ -1631,8 +1673,8 @@ def run_once(expiry_mode: str = "auto", test_scan: bool = False):
         print("No high-conviction setups right now.")
         return
 
-    if not test_scan and not (0 <= elapsed < MIN_CONFIRM_MINS):
-        save_current_state(results)
+    if not test_scan:
+        save_current_state(prev_stocks, results)
 
     if not ban_ok and BLOCK_IF_BAN_LIST_FAILS:
         for r in results:
@@ -1659,8 +1701,8 @@ def run_once(expiry_mode: str = "auto", test_scan: bool = False):
     }
     results.sort(key=lambda r: (action_rank.get(r["Action"], 10), -r["Score"]))
 
-    ce_list = [r for r in results if r["Bias"] == "CE"][:5]
-    pe_list = [r for r in results if r["Bias"] == "PE"][:5]
+    ce_list = [r for r in results if r["Bias"] == "CE"]
+    pe_list = [r for r in results if r["Bias"] == "PE"]
 
     print_mobile_cards("BULLISH (CE) — LIVE ALERTS ACTIVE", ce_list)
     pe_hdr = "BEARISH (PE) — SILENT PAPER TRACKING ONLY" if CE_ONLY_LIVE else ("BEARISH (PE) — QUALITY-ONLY LIVE ALERTS ACTIVE" if PE_QUALITY_ONLY else "BEARISH (PE) — LIVE ALERTS ACTIVE")
